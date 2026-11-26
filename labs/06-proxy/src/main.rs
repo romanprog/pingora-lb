@@ -1,0 +1,126 @@
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpListener;
+
+mod router;
+
+// Shared server state (lives for the entire lifetime of the process).
+struct AppState {
+    started_at: Instant,
+    config_version: AtomicU64,
+    total_requests: AtomicU64,
+    router: router::DynamicRouter,
+}
+// The `AppState` struct is wrapped in an `Arc` (atomic reference counter) so that it can be shared across multiple tasks safely. Each task can read and update the atomic counters without needing locks, which allows for efficient concurrent access.
+const BIND_ADDR: &str = "127.0.0.1:8081";
+
+// Main handler for a single HTTP request.
+// Returns Infallible as the error type since any business error is turned into a valid HTTP response (404/500).
+async fn handle_request(
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+    state: Arc<AppState>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    // Atomically increment the request counter without locks.
+    // fetch_add returns the PREVIOUS value, so we add 1.
+    let req_num = state.total_requests.fetch_add(1, Ordering::Relaxed) + 1;
+
+    // In Rust it is convenient to match a (Method, Path) tuple directly.
+    match (req.method(), req.uri().path()) {
+        (&Method::GET, "/hello") => {
+            let body = format!(
+                "Hello from hproxy sandbox!\nYour IP: {}\nProtocol: {:?}\nRequest #: {}\n",
+                peer_addr,
+                req.version(),
+                req_num
+            );
+            Ok(text_response(StatusCode::OK, body))
+        }
+
+        (&Method::GET, "/config_version") => {
+            let ver = state.config_version.load(Ordering::Relaxed);
+            let uptime = state.started_at.elapsed().as_secs();
+            let body = format!("version={ver}\nuptime_secs={uptime}\nrequests={req_num}\n");
+            Ok(text_response(StatusCode::OK, body))
+        }
+
+        _ => Ok(text_response(StatusCode::NOT_FOUND, "404 Not Found\n".to_owned())),
+    }
+}
+
+// Helper function to pack a String into a typed hyper HTTP response.
+fn text_response(status: StatusCode, text: String) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from(text)))
+        .expect("static headers are always valid")
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let addr: SocketAddr = BIND_ADDR.parse()?;
+    let listener = TcpListener::bind(addr).await?;
+    println!("Listening on http://{addr}");
+
+    let router = router::DynamicRouter::new(router::RoutingTable::default());
+    router.upsert_shop(
+        &["shop.com", "www.shop.com"],
+        router::ShopConfig {
+            domains: Box::new(),
+            id: 1,
+            shop_name: Arc::from("Shop Name"),
+        }
+    );  
+    router.upsert_shop(
+        &["example.com", "www.example.com"],
+        router::ShopConfig {
+            id: 2,
+            shop_name: Arc::from("Example Shop"),
+        }
+    );
+
+    // Wrap the state in Arc (atomic reference counter on the heap).
+    let state = Arc::new(AppState {
+        started_at: Instant::now(),
+        config_version: AtomicU64::new(100_042),
+        total_requests: AtomicU64::new(0),
+        router: router::DynamicRouter::new(router::RoutingTable::default()),
+    });
+
+    loop {
+        // 1. Wait for an incoming TCP connection
+        let (tcp_stream, peer_addr) = listener.accept().await?;
+
+        // Clone #1: create a new Arc pointer specifically for this TCP connection's task
+        let conn_state = Arc::clone(&state);
+
+        // Wrap the Tokio socket in an adapter understood by hyper 1.x
+        let io = TokioIo::new(tcp_stream);
+
+        // 2. Spawn a separate lightweight task (similar to a goroutine in Go) per connection
+        tokio::spawn(async move {
+            // service_fn is called for EVERY HTTP request within a keep-alive connection
+            let service = service_fn(move |req| {
+                // Clone #2: create an Arc pointer for this specific HTTP request
+                let req_state = Arc::clone(&conn_state);
+                handle_request(req, peer_addr, req_state)
+            });
+
+            if let Err(err) = http1::Builder::new().serve_connection(io, service).await {
+                eprintln!("Connection error from {peer_addr}: {err}");
+            }
+        });
+    }
+}

@@ -1,5 +1,16 @@
+[package]
+name = "my-macros"
+description = "My macros"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+
 [lib]
 proc-macro = true
+
+[lints]
+workspace = true
 
 [dependencies]
 syn = { version = "2.0", features = ["full"] }

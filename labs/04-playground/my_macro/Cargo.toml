@@ -1,0 +1,14 @@
+[package]
+name = "my_macro"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+syn = { version = "2.0", features = ["full"] }
+quote = "1.0"
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true

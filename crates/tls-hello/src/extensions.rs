@@ -46,8 +46,9 @@ pub(crate) fn parse_server_name<'a>(
 
             // Fast path (99.99%): SNI sits inside a single TLS record -> zero-copy!
             if let Some(contiguous) = list_cursor.read_contiguous_slice(name_len) {
-                let valid = validate_sni(contiguous)?;
-                return Ok(Some(Cow::Borrowed(valid)));
+                let s = std::str::from_utf8(contiguous).map_err(|_| HelloError::InvalidSni)?;
+                validate_sni(s)?;
+                return Ok(Some(Cow::Borrowed(s)));
             }
 
             // Slow path (anti-DPI split right across SNI): reassemble across records.
@@ -59,10 +60,9 @@ pub(crate) fn parse_server_name<'a>(
                         .ok_or(HelloError::MalformedHandshake)?,
                 );
             }
-            validate_sni(&owned_bytes)?;
-            // `owned_bytes` is already proven valid ASCII/UTF-8 by `validate_sni_str`
             let owned_string =
                 String::from_utf8(owned_bytes).map_err(|_| HelloError::InvalidSni)?;
+            validate_sni(&owned_string)?;
             return Ok(Some(Cow::Owned(owned_string)));
         }
 
@@ -74,12 +74,11 @@ pub(crate) fn parse_server_name<'a>(
     Ok(None)
 }
 
-fn validate_sni(raw: &[u8]) -> Result<&str, HelloError> {
-    let s = std::str::from_utf8(raw).map_err(|_| HelloError::InvalidSni)?;
+pub fn validate_sni(s: &str) -> Result<(), HelloError> {
     if s.ends_with('.') || !s.contains('.') || DnsName::try_from(s).is_err() {
         return Err(HelloError::InvalidSni);
     }
-    Ok(s)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -88,29 +87,44 @@ mod tests {
 
     #[test]
     fn validates_rfc1035_hostnames() {
-        assert_eq!(
-            validate_sni(b"Shop-123.Horoshop.UA"),
-            Ok("Shop-123.Horoshop.UA")
-        );
+        assert_eq!(validate_sni("Shop-123.Horoshop.UA"), Ok(()));
+        assert_eq!(validate_sni("a_b.example.com"), Ok(()));
 
-        assert_eq!(validate_sni(b"a_b.example.com"), Ok("a_b.example.com"));
+        let max_label = format!("{}.com", "a".repeat(63));
+        assert_eq!(validate_sni(&max_label), Ok(()));
 
-        let max_label = "a".repeat(63);
-        assert_eq!(
-            validate_sni(max_label.as_bytes()),
-            Err(HelloError::InvalidSni)
-        );
+        let too_long_label = format!("{}.com", "a".repeat(64));
+        assert_eq!(validate_sni(&too_long_label), Err(HelloError::InvalidSni));
 
-        let too_long_label = "a".repeat(64);
-        assert_eq!(
-            validate_sni(too_long_label.as_bytes()),
-            Err(HelloError::InvalidSni)
-        );
-        assert_eq!(validate_sni(b""), Err(HelloError::InvalidSni));
-        assert_eq!(validate_sni(b"127.0.0.1"), Err(HelloError::InvalidSni));
-        assert_eq!(validate_sni(b".leading.dot"), Err(HelloError::InvalidSni));
-        assert_eq!(validate_sni(b"trailing.dot."), Err(HelloError::InvalidSni));
-        assert_eq!(validate_sni(b"empty..label"), Err(HelloError::InvalidSni));
-        assert_eq!(validate_sni(b"bad/char.com"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni(""), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("localhost"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("127.0.0.1"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("::1"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni(".leading.dot"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("trailing.dot."), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("empty..label"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("bad/char.com"), Err(HelloError::InvalidSni));
+    }
+
+    #[test]
+    fn parses_contiguous_sni_borrowed_and_split_sni_owned() {
+        // Extension payload: list_len (2) + host_name type (1) + name_len (2) + "shop.horoshop.ua" (16)
+        let host = b"shop.horoshop.ua";
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&u16::try_from(1 + 2 + host.len()).unwrap().to_be_bytes());
+        ext.push(SNI_NAME_TYPE_HOST_NAME);
+        ext.extend_from_slice(&u16::try_from(host.len()).unwrap().to_be_bytes());
+        ext.extend_from_slice(host);
+
+        // Fast path: single contiguous slice -> Cow::Borrowed
+        let single_chunk = [ext.as_slice()];
+        let borrowed = parse_server_name(RecordCursor::new(&single_chunk, ext.len())).unwrap();
+        assert!(matches!(borrowed, Some(Cow::Borrowed("shop.horoshop.ua"))));
+
+        // Slow path: TLS record boundary splits right in the middle of the SNI hostname -> Cow::Owned
+        let split_at = ext.len() - 6;
+        let split_chunks = [&ext[..split_at], &ext[split_at..]];
+        let owned = parse_server_name(RecordCursor::new(&split_chunks, ext.len())).unwrap();
+        assert!(matches!(owned, Some(Cow::Owned(ref s)) if s == "shop.horoshop.ua"));
     }
 }

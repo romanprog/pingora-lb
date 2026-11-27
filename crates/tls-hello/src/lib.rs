@@ -45,3 +45,7 @@ pub struct ClientHelloInfo<'a> {
 pub fn inspect_client_hello(buf: &[u8]) -> Result<InspectStatus<ClientHelloInfo<'_>>, HelloError> {
     record::inspect_records(buf)
 }
+
+pub fn is_valid_fqdn(s: &str) -> Result<(), HelloError> {
+    extensions::validate_sni(s)
+}

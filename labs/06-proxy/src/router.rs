@@ -1,10 +1,10 @@
 use std::borrow::Borrow;
 use std::fmt;
 use std::sync::Arc;
+use tls_hello;
 
 use arc_swap::ArcSwap;
 use imbl::HashMap;
-use rustls_pki_types::DnsName;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -12,7 +12,7 @@ pub struct Domain(Arc<str>);
 
 impl Domain {
     pub fn parse(raw: &str) -> Option<Self> {
-        if !is_valid_fqdn(raw) {
+        if tls_hello::is_valid_fqdn(raw).is_err() {
             return None;
         }
         let normalized: Arc<str> = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -210,8 +210,4 @@ impl DynamicRouter {
         self.active.store(Arc::new(table));
         Ok(())
     }
-}
-
-fn is_valid_fqdn(s: &str) -> bool {
-    !s.ends_with('.') && s.contains('.') && DnsName::try_from(s).is_ok()
 }

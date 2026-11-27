@@ -1,0 +1,12 @@
+[package]
+name = "proxy-v2"
+description = "Zero-allocation synchronous HAProxy PROXY protocol v2 binary header parser"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]

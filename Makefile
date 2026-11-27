@@ -32,5 +32,8 @@ run-lab04: ## Run Lab 04: Playground
 run-lab05: ## Run Lab 05: Playground
 	$(CARGO) run -p lab-05-playground
 
+run-lab06: ## Run Lab 06: Proxy
+	$(CARGO) run -p hproxy-sandbox
+
 install-sys-deps: ## Install Linux C/C++ packages needed to compile Pingora (BoringSSL/OpenSSL)
 	sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev

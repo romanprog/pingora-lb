@@ -1,0 +1,804 @@
+=== src/lib.rs ===
+//! Zero-copy synchronous pre-SSL `TLS` `ClientHello` and `SNI` inspector.
+//!
+//! Ported from `hlb::sni` into a pure `&[u8]` parser with zero heap allocations and no
+//! async or stream dependencies. Supports both single-record `ClientHello`s (fast path)
+//! and `RFC 8446` §5.1 multi-record fragmented `ClientHello`s while borrowing `sni`
+//! directly from the caller's input buffer.
+//!
+//! # Module Layout
+//! - `error`: [`HelloError`] domain error type and `Display` / `Error` impls.
+//! - `wire`: Encapsulated zero-copy cursor over one or more record payload slices.
+//! - `record`: Outer TLS Record framing (`0x16`, legacy version, fragment collection).
+//! - `handshake`: `ClientHello` handshake header and body parsing.
+//! - `extensions`: Extension parsers (currently `SNI` `0x0000` + `RFC 1035` DNS validation).
+
+mod error;
+mod extensions;
+mod handshake;
+mod record;
+mod wire;
+
+pub use error::HelloError;
+pub use extensions::MAX_SNI_LEN;
+pub use handshake::MAX_CLIENT_HELLO_HANDSHAKE_BYTES;
+pub use record::{MAX_HANDSHAKE_RECORDS, MAX_TLS_RECORD_PAYLOAD};
+
+/// Incremental inspection outcome for a non-consuming pre-SSL parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectStatus<T> {
+    Complete(T),
+    Incomplete { min_needed: Option<usize> },
+}
+
+/// Zero-copy view of a `TLS` `ClientHello` borrowing directly from the input buffer `'a`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientHelloInfo<'a> {
+    /// Validated ASCII `SNI` hostname as sent on the wire (case preserved for zero-copy borrowing),
+    /// or `None` if the `ClientHello` omitted the `server_name` extension.
+    pub sni: Option<&'a str>,
+    // Future-proof hooks for JA3/JA4 fingerprinting without changing the parser architecture:
+    pub tls_version: u16,
+    // pub cipher_suites_raw: &'a [u8],
+    // pub extensions_raw: &'a [u8],
+}
+
+/// Inspects a `TLS` `ClientHello` without consuming bytes (the full buffer must still be passed to `rustls`).
+///
+/// Fails fast on non-TLS prefixes (e.g. plaintext HTTP) even before 5 bytes arrive.
+/// Returns [`InspectStatus::Incomplete`] with a lower-bound `min_needed` hint whenever
+/// more bytes are required from the socket.
+pub fn inspect_client_hello(buf: &[u8]) -> Result<InspectStatus<ClientHelloInfo<'_>>, HelloError> {
+    record::inspect_records(buf)
+}
+
+=== src/error.rs ===
+use std::fmt;
+
+/// Errors returned while inspecting a buffer for a `TLS` `ClientHello`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelloError {
+    NotTlsHandshake,
+    RecordTooLarge,
+    MalformedHandshake,
+    InvalidSni,
+}
+
+impl fmt::Display for HelloError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotTlsHandshake => {
+                write!(f, "incoming bytes do not start with a TLS Handshake record")
+            }
+            Self::RecordTooLarge => write!(f, "TLS record or ClientHello exceeds maximum size"),
+            Self::MalformedHandshake => write!(f, "malformed TLS ClientHello handshake structure"),
+            Self::InvalidSni => write!(f, "SNI extension contains an invalid DNS hostname"),
+        }
+    }
+}
+
+impl std::error::Error for HelloError {}
+
+=== src/wire.rs ===
+//! Low-level zero-copy cursor over one or more `TLS` record payload slices.
+//!
+//! Encapsulating the cursor in its own module ensures higher layers (`record`,
+//! `handshake`, `extensions`) cannot bypass bounds checks or corrupt internal offsets.
+
+/// Zero-allocation bounded cursor over one or more `TLS` record payload slices.
+#[derive(Clone, Copy)]
+pub(crate) struct RecordCursor<'a, 's> {
+    chunks: &'s [&'a [u8]],
+    chunk_idx: usize,
+    offset: usize,
+    remaining: usize,
+}
+
+impl<'a, 's> RecordCursor<'a, 's> {
+    pub(crate) const fn new(chunks: &'s [&'a [u8]], remaining: usize) -> Self {
+        Self {
+            chunks,
+            chunk_idx: 0,
+            offset: 0,
+            remaining,
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn advance_empty_chunks(&mut self) {
+        while self.chunk_idx < self.chunks.len() && self.offset >= self.chunks[self.chunk_idx].len()
+        {
+            self.chunk_idx += 1;
+            self.offset = 0;
+        }
+    }
+
+    pub(crate) fn read_u8(&mut self) -> Option<u8> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.advance_empty_chunks();
+        let chunk = self.chunks.get(self.chunk_idx)?;
+        let byte = *chunk.get(self.offset)?;
+        self.offset += 1;
+        self.remaining -= 1;
+        Some(byte)
+    }
+
+    pub(crate) fn read_u16(&mut self) -> Option<u16> {
+        Some(u16::from_be_bytes([self.read_u8()?, self.read_u8()?]))
+    }
+
+    pub(crate) fn read_u24(&mut self) -> Option<usize> {
+        let b0 = self.read_u8()?;
+        let b1 = self.read_u8()?;
+        let b2 = self.read_u8()?;
+        Some((usize::from(b0) << 16) | (usize::from(b1) << 8) | usize::from(b2))
+    }
+
+    pub(crate) fn skip(&mut self, mut len: usize) -> Option<()> {
+        if len > self.remaining {
+            return None;
+        }
+        while len > 0 {
+            self.advance_empty_chunks();
+            let chunk = self.chunks.get(self.chunk_idx)?;
+            let step = (chunk.len() - self.offset).min(len);
+            self.offset += step;
+            self.remaining -= step;
+            len -= step;
+        }
+        Some(())
+    }
+
+    pub(crate) fn take_subcursor(&mut self, len: usize) -> Option<Self> {
+        if len > self.remaining {
+            return None;
+        }
+        let sub = Self {
+            chunks: self.chunks,
+            chunk_idx: self.chunk_idx,
+            offset: self.offset,
+            remaining: len,
+        };
+        self.skip(len)?;
+        Some(sub)
+    }
+
+    pub(crate) fn read_contiguous_slice(&mut self, len: usize) -> Option<&'a [u8]> {
+        if len > self.remaining {
+            return None;
+        }
+        if len == 0 {
+            return Some(&[]);
+        }
+        self.advance_empty_chunks();
+        let chunk = self.chunks.get(self.chunk_idx)?;
+        let end = self.offset.checked_add(len)?;
+        let slice = chunk.get(self.offset..end)?;
+        self.offset = end;
+        self.remaining -= len;
+        Some(slice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_multi_byte_integers_across_chunk_boundaries() {
+        let chunks: [&[u8]; 3] = [&[0x01], &[0x02, 0x03], &[0x04, 0x05, 0x06]];
+        let mut cursor = RecordCursor::new(&chunks, 6);
+
+        assert_eq!(cursor.read_u16(), Some(0x0102));
+        assert_eq!(cursor.read_u24(), Some(0x030405));
+        assert_eq!(cursor.read_u8(), Some(0x06));
+        assert!(cursor.is_empty());
+        assert_eq!(cursor.read_u8(), None);
+    }
+
+    #[test]
+    fn subcursor_enforces_length_bounds_and_advances_parent() {
+        let chunks: [&[u8]; 2] = [&[0xAA, 0xBB], &[0xCC, 0xDD]];
+        let mut cursor = RecordCursor::new(&chunks, 4);
+
+        let mut sub = cursor.take_subcursor(3).unwrap();
+        assert_eq!(sub.read_u16(), Some(0xAABB));
+        assert_eq!(sub.read_u8(), Some(0xCC));
+        assert_eq!(sub.read_u8(), None);
+
+        assert_eq!(cursor.read_u8(), Some(0xDD));
+        assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn read_contiguous_slice_borrows_within_chunk_and_rejects_split_slice() {
+        let chunks: [&[u8]; 2] = [b"ab", b"cd"];
+        let mut cursor = RecordCursor::new(&chunks, 4);
+
+        assert_eq!(cursor.read_contiguous_slice(2), Some(b"ab".as_slice()));
+        assert_eq!(cursor.read_contiguous_slice(2), Some(b"cd".as_slice()));
+
+        let mut split_cursor = RecordCursor::new(&chunks, 4);
+        assert_eq!(split_cursor.read_contiguous_slice(3), None);
+    }
+}
+
+=== src/record.rs ===
+//! Outer `TLS` Record layer framing (`0x16` Handshake, legacy version, and `RFC 8446` §5.1
+//! multi-record fragment collection without heap allocation).
+
+use crate::error::HelloError;
+use crate::handshake::{
+    self, MAX_CLIENT_HELLO_HANDSHAKE_BYTES, TLS_HANDSHAKE_CLIENT_HELLO, TLS_HANDSHAKE_HEADER_LEN,
+};
+use crate::wire::RecordCursor;
+use crate::{ClientHelloInfo, InspectStatus};
+
+const TLS_RECORD_HEADER_LEN: usize = 5;
+const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
+const TLS_LEGACY_MAJOR_VERSION: u8 = 0x03;
+const TLS_MAX_LEGACY_MINOR_VERSION: u8 = 0x04;
+
+/// Maximum `TLSPlaintext` record payload per `RFC 8446` §5.1 (`2^14` bytes).
+pub const MAX_TLS_RECORD_PAYLOAD: usize = 16_384;
+
+/// Maximum consecutive `TLS` handshake records permitted for a single `ClientHello`.
+pub const MAX_HANDSHAKE_RECORDS: usize = 8;
+
+pub(crate) fn inspect_records(
+    buf: &[u8],
+) -> Result<InspectStatus<ClientHelloInfo<'_>>, HelloError> {
+    let mut records: [&[u8]; MAX_HANDSHAKE_RECORDS] = [&[]; MAX_HANDSHAKE_RECORDS];
+    let mut record_count: usize = 0;
+    let mut total_payload: usize = 0;
+    let mut offset: usize = 0;
+    let mut expected_hs_total: Option<usize> = None;
+
+    loop {
+        // Validate any partial TLS record header prefix eagerly so non-TLS traffic fails fast.
+        let avail = buf.len() - offset;
+        if avail < TLS_RECORD_HEADER_LEN {
+            validate_record_header_prefix(&buf[offset..])?;
+            let remaining_hs = expected_hs_total
+                .map(|total| total.saturating_sub(total_payload))
+                .unwrap_or(0);
+            return Ok(InspectStatus::Incomplete {
+                min_needed: Some(offset + TLS_RECORD_HEADER_LEN + remaining_hs),
+            });
+        }
+
+        let record_len = validate_record_header(&buf[offset..offset + TLS_RECORD_HEADER_LEN])?;
+        let next_payload_total = total_payload.saturating_add(record_len);
+        if record_count > 0
+            && next_payload_total > MAX_CLIENT_HELLO_HANDSHAKE_BYTES + MAX_TLS_RECORD_PAYLOAD
+        {
+            return Err(HelloError::RecordTooLarge);
+        }
+
+        let record_end = offset + TLS_RECORD_HEADER_LEN + record_len;
+        if buf.len() < record_end {
+            // Fail fast on malformed handshake type or oversized handshake length inside Record #1.
+            if record_count == 0 {
+                let partial_payload = &buf[offset + TLS_RECORD_HEADER_LEN..];
+                if let Some(&first_byte) = partial_payload.first()
+                    && first_byte != TLS_HANDSHAKE_CLIENT_HELLO
+                {
+                    return Err(HelloError::MalformedHandshake);
+                }
+                if partial_payload.len() >= TLS_HANDSHAKE_HEADER_LEN {
+                    let _ = handshake::parse_total_len([
+                        partial_payload[0],
+                        partial_payload[1],
+                        partial_payload[2],
+                        partial_payload[3],
+                    ])?;
+                }
+            }
+            return Ok(InspectStatus::Incomplete {
+                min_needed: Some(record_end),
+            });
+        }
+
+        let payload = &buf[offset + TLS_RECORD_HEADER_LEN..record_end];
+        records[record_count] = payload;
+        record_count += 1;
+        total_payload = next_payload_total;
+        offset = record_end;
+
+        if expected_hs_total.is_none() && total_payload >= TLS_HANDSHAKE_HEADER_LEN {
+            let mut hdr_cursor =
+                RecordCursor::new(&records[..record_count], TLS_HANDSHAKE_HEADER_LEN);
+            let hdr_bytes = [
+                hdr_cursor.read_u8().ok_or(HelloError::MalformedHandshake)?,
+                hdr_cursor.read_u8().ok_or(HelloError::MalformedHandshake)?,
+                hdr_cursor.read_u8().ok_or(HelloError::MalformedHandshake)?,
+                hdr_cursor.read_u8().ok_or(HelloError::MalformedHandshake)?,
+            ];
+            expected_hs_total = Some(handshake::parse_total_len(hdr_bytes)?);
+        }
+
+        if let Some(hs_total) = expected_hs_total
+            && total_payload >= hs_total
+        {
+            let info = handshake::parse_client_hello(&records[..record_count], hs_total)?;
+            return Ok(InspectStatus::Complete(info));
+        }
+
+        if record_count >= MAX_HANDSHAKE_RECORDS {
+            return Err(HelloError::MalformedHandshake);
+        }
+    }
+}
+
+fn validate_record_header_prefix(prefix: &[u8]) -> Result<(), HelloError> {
+    if let Some(&content_type) = prefix.first()
+        && content_type != TLS_CONTENT_TYPE_HANDSHAKE
+    {
+        return Err(HelloError::NotTlsHandshake);
+    }
+    if let Some(&major) = prefix.get(1)
+        && major != TLS_LEGACY_MAJOR_VERSION
+    {
+        return Err(HelloError::NotTlsHandshake);
+    }
+    if let Some(&minor) = prefix.get(2)
+        && minor > TLS_MAX_LEGACY_MINOR_VERSION
+    {
+        return Err(HelloError::NotTlsHandshake);
+    }
+    Ok(())
+}
+
+fn validate_record_header(header: &[u8]) -> Result<usize, HelloError> {
+    validate_record_header_prefix(header)?;
+
+    let record_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    if record_len == 0 {
+        return Err(HelloError::MalformedHandshake);
+    }
+    if record_len > MAX_TLS_RECORD_PAYLOAD {
+        return Err(HelloError::RecordTooLarge);
+    }
+    Ok(record_len)
+}
+
+=== src/handshake.rs ===
+//! `TLS` `ClientHello` handshake header and body parser (`RFC 5246` / `RFC 8446`).
+
+use crate::ClientHelloInfo;
+use crate::error::HelloError;
+use crate::extensions::{self, TLS_EXT_SERVER_NAME};
+use crate::wire::RecordCursor;
+
+pub(crate) const TLS_HANDSHAKE_HEADER_LEN: usize = 4;
+pub(crate) const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
+
+/// Maximum reassembled `ClientHello` handshake size across `TLS` records (`32 KiB`).
+pub const MAX_CLIENT_HELLO_HANDSHAKE_BYTES: usize = 32_768;
+
+pub(crate) fn parse_total_len(header: [u8; 4]) -> Result<usize, HelloError> {
+    if header[0] != TLS_HANDSHAKE_CLIENT_HELLO {
+        return Err(HelloError::MalformedHandshake);
+    }
+    let hs_len =
+        (usize::from(header[1]) << 16) | (usize::from(header[2]) << 8) | usize::from(header[3]);
+    let total = TLS_HANDSHAKE_HEADER_LEN + hs_len;
+    if total > MAX_CLIENT_HELLO_HANDSHAKE_BYTES {
+        return Err(HelloError::RecordTooLarge);
+    }
+    Ok(total)
+}
+
+pub(crate) fn parse_client_hello<'a>(
+    chunks: &[&'a [u8]],
+    hs_total: usize,
+) -> Result<ClientHelloInfo<'a>, HelloError> {
+    let mut hs_cursor = RecordCursor::new(chunks, hs_total);
+
+    let msg_type = hs_cursor.read_u8().ok_or(HelloError::MalformedHandshake)?;
+    if msg_type != TLS_HANDSHAKE_CLIENT_HELLO {
+        return Err(HelloError::MalformedHandshake);
+    }
+    let hs_len = hs_cursor.read_u24().ok_or(HelloError::MalformedHandshake)?;
+    let mut cursor = hs_cursor
+        .take_subcursor(hs_len)
+        .ok_or(HelloError::MalformedHandshake)?;
+
+    // client_version / legacy_version (2) + random (32)
+    let tls_version = cursor.read_u16().ok_or(HelloError::MalformedHandshake)?;
+    cursor.skip(32).ok_or(HelloError::MalformedHandshake)?;
+
+    // legacy_session_id (1-byte length <= 32)
+    let session_id_len = usize::from(cursor.read_u8().ok_or(HelloError::MalformedHandshake)?);
+    if session_id_len > 32 {
+        return Err(HelloError::MalformedHandshake);
+    }
+    cursor
+        .skip(session_id_len)
+        .ok_or(HelloError::MalformedHandshake)?;
+
+    // cipher_suites (2-byte length, non-empty, multiple of 2)
+    let cipher_suites_len = usize::from(cursor.read_u16().ok_or(HelloError::MalformedHandshake)?);
+    if cipher_suites_len == 0 || cipher_suites_len % 2 != 0 {
+        return Err(HelloError::MalformedHandshake);
+    }
+    cursor
+        .skip(cipher_suites_len)
+        .ok_or(HelloError::MalformedHandshake)?;
+
+    // legacy_compression_methods (1-byte length >= 1)
+    let compression_len = usize::from(cursor.read_u8().ok_or(HelloError::MalformedHandshake)?);
+    if compression_len == 0 {
+        return Err(HelloError::MalformedHandshake);
+    }
+    cursor
+        .skip(compression_len)
+        .ok_or(HelloError::MalformedHandshake)?;
+
+    // Extensions block is optional in legacy TLS
+    if cursor.is_empty() {
+        return Ok(ClientHelloInfo {
+            sni: None,
+            tls_version,
+        });
+    }
+
+    let extensions_len = usize::from(cursor.read_u16().ok_or(HelloError::MalformedHandshake)?);
+    let mut ext_cursor = cursor
+        .take_subcursor(extensions_len)
+        .ok_or(HelloError::MalformedHandshake)?;
+    if !cursor.is_empty() {
+        return Err(HelloError::MalformedHandshake);
+    }
+
+    let mut sni: Option<&'a str> = None;
+    while !ext_cursor.is_empty() {
+        let ext_type = ext_cursor
+            .read_u16()
+            .ok_or(HelloError::MalformedHandshake)?;
+        let ext_len = usize::from(
+            ext_cursor
+                .read_u16()
+                .ok_or(HelloError::MalformedHandshake)?,
+        );
+        let ext_data = ext_cursor
+            .take_subcursor(ext_len)
+            .ok_or(HelloError::MalformedHandshake)?;
+
+        if ext_type == TLS_EXT_SERVER_NAME {
+            sni = extensions::parse_server_name(ext_data)?;
+            break;
+        }
+    }
+
+    Ok(ClientHelloInfo { sni, tls_version })
+}
+
+=== src/extensions.rs ===
+//! `TLS` `ClientHello` extension parsers.
+//!
+//! Currently parses the `server_name` (`SNI`, `0x0000`) extension with strict `RFC 1035`
+//! DNS hostname validation. Additional extensions (e.g. `ALPN` `0x0010`, `supported_versions`
+//! `0x002b`) can be added here cleanly.
+
+use crate::error::HelloError;
+use crate::wire::RecordCursor;
+use rustls_pki_types::DnsName;
+
+pub(crate) const TLS_EXT_SERVER_NAME: u16 = 0x0000;
+const SNI_NAME_TYPE_HOST_NAME: u8 = 0x00;
+
+/// Maximum valid `DNS` `FQDN` length per `RFC 1035` (`253` ASCII characters).
+pub const MAX_SNI_LEN: usize = 253;
+/// Maximum single `DNS` label length per `RFC 1035` (`63` ASCII characters).
+const MAX_DNS_LABEL_LEN: usize = 63;
+
+pub(crate) fn parse_server_name<'a>(
+    mut cursor: RecordCursor<'a, '_>,
+) -> Result<Option<&'a str>, HelloError> {
+    let list_len = usize::from(cursor.read_u16().ok_or(HelloError::MalformedHandshake)?);
+    if list_len == 0 {
+        return Err(HelloError::MalformedHandshake);
+    }
+    let mut list_cursor = cursor
+        .take_subcursor(list_len)
+        .ok_or(HelloError::MalformedHandshake)?;
+    if !cursor.is_empty() {
+        return Err(HelloError::MalformedHandshake);
+    }
+
+    while !list_cursor.is_empty() {
+        let name_type = list_cursor
+            .read_u8()
+            .ok_or(HelloError::MalformedHandshake)?;
+        let name_len = usize::from(
+            list_cursor
+                .read_u16()
+                .ok_or(HelloError::MalformedHandshake)?,
+        );
+
+        if name_type == SNI_NAME_TYPE_HOST_NAME {
+            let name_bytes = list_cursor
+                .read_contiguous_slice(name_len)
+                .ok_or(HelloError::MalformedHandshake)?;
+            return Ok(Some(validate_sni(name_bytes)?));
+        }
+
+        list_cursor
+            .skip(name_len)
+            .ok_or(HelloError::MalformedHandshake)?;
+    }
+
+    Ok(None)
+}
+
+fn validate_sni(raw: &[u8]) -> Result<&str, HelloError> {
+    let s = std::str::from_utf8(raw).map_err(|_| HelloError::InvalidSni)?;
+    if s.ends_with('.') || !s.contains('.') || DnsName::try_from(s).is_err() {
+        return Err(HelloError::InvalidSni);
+    }
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_rfc1035_hostnames() {
+        assert_eq!(
+            validate_sni(b"Shop-123.Horoshop.UA"),
+            Ok("Shop-123.Horoshop.UA")
+        );
+        assert_eq!(validate_sni(b"a_b.example.com"), Ok("a_b.example.com"));
+
+        let max_label = "a".repeat(63);
+        assert_eq!(validate_sni(max_label.as_bytes()), Ok(max_label.as_str()));
+
+        let too_long_label = "a".repeat(64);
+        assert_eq!(
+            validate_sni(too_long_label.as_bytes()),
+            Err(HelloError::InvalidSni)
+        );
+        assert_eq!(validate_sni(b""), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni(b".leading.dot"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni(b"trailing.dot."), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni(b"empty..label"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni(b"bad/char.com"), Err(HelloError::InvalidSni));
+    }
+}
+
+=== tests/client_hello.rs ===
+//! Black-box integration tests exercising only the public `tls_hello` crate API.
+
+use tls_hello::{ClientHelloInfo, HelloError, InspectStatus, inspect_client_hello};
+
+const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
+const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
+const TLS_EXT_SERVER_NAME: u16 = 0x0000;
+const SNI_NAME_TYPE_HOST_NAME: u8 = 0x00;
+
+fn build_client_hello_handshake(
+    tls_version: [u8; 2],
+    sni: Option<&[u8]>,
+    dummy_padding_len: usize,
+) -> Vec<u8> {
+    let mut extensions = Vec::new();
+
+    if dummy_padding_len > 0 {
+        // TLS Padding extension (0x0015) simulating large Post-Quantum key share payload
+        extensions.extend_from_slice(&0x0015u16.to_be_bytes());
+        extensions.extend_from_slice(&u16::try_from(dummy_padding_len).unwrap().to_be_bytes());
+        extensions.resize(extensions.len() + dummy_padding_len, 0x00);
+    }
+
+    if let Some(host) = sni {
+        let host_len = u16::try_from(host.len()).unwrap();
+        let list_len = 1 + 2 + host_len;
+        let ext_len = 2 + list_len;
+
+        extensions.extend_from_slice(&TLS_EXT_SERVER_NAME.to_be_bytes());
+        extensions.extend_from_slice(&ext_len.to_be_bytes());
+        extensions.extend_from_slice(&list_len.to_be_bytes());
+        extensions.push(SNI_NAME_TYPE_HOST_NAME);
+        extensions.extend_from_slice(&host_len.to_be_bytes());
+        extensions.extend_from_slice(host);
+    }
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&tls_version);
+    body.extend_from_slice(&[0xAA; 32]); // random
+    body.push(32); // session_id len
+    body.extend_from_slice(&[0xBB; 32]); // session_id
+    body.extend_from_slice(&4u16.to_be_bytes()); // cipher_suites len
+    body.extend_from_slice(&[0x13, 0x01, 0x13, 0x02]);
+    body.push(1); // compression_methods len
+    body.push(0x00);
+
+    if !extensions.is_empty() {
+        body.extend_from_slice(&u16::try_from(extensions.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(&extensions);
+    }
+
+    let hs_len = body.len();
+    let mut handshake = Vec::with_capacity(4 + hs_len);
+    handshake.push(TLS_HANDSHAKE_CLIENT_HELLO);
+    handshake.push(u8::try_from((hs_len >> 16) & 0xFF).unwrap());
+    handshake.push(u8::try_from((hs_len >> 8) & 0xFF).unwrap());
+    handshake.push(u8::try_from(hs_len & 0xFF).unwrap());
+    handshake.extend_from_slice(&body);
+    handshake
+}
+
+fn wrap_handshake_records(handshake: &[u8], chunk_sizes: &[usize]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    let mut pos = 0;
+    let mut idx = 0;
+    while pos < handshake.len() {
+        let chunk_len = chunk_sizes
+            .get(idx)
+            .copied()
+            .unwrap_or(handshake.len() - pos)
+            .min(handshake.len() - pos);
+        wire.extend_from_slice(&[TLS_CONTENT_TYPE_HANDSHAKE, 0x03, 0x01]);
+        wire.extend_from_slice(&u16::try_from(chunk_len).unwrap().to_be_bytes());
+        wire.extend_from_slice(&handshake[pos..pos + chunk_len]);
+        pos += chunk_len;
+        idx += 1;
+    }
+    wire
+}
+
+fn build_client_hello_record(sni: Option<&[u8]>, dummy_padding_len: usize) -> Vec<u8> {
+    let handshake = build_client_hello_handshake([0x03, 0x03], sni, dummy_padding_len);
+    wrap_handshake_records(&handshake, &[handshake.len()])
+}
+
+#[test]
+fn inspects_single_record_client_hello_zero_copy() {
+    let mut wire = build_client_hello_record(Some(b"Shop-123.Horoshop.UA"), 0);
+    wire.extend_from_slice(b"TRAILING_PIPELINED_BYTES");
+
+    let status = inspect_client_hello(&wire).expect("valid ClientHello");
+    assert_eq!(
+        status,
+        InspectStatus::Complete(ClientHelloInfo {
+            sni: Some("Shop-123.Horoshop.UA"),
+            tls_version: 0x0303,
+        })
+    );
+}
+
+#[test]
+fn inspects_client_hello_without_sni() {
+    let wire = build_client_hello_record(None, 0);
+    assert_eq!(
+        inspect_client_hello(&wire).expect("valid ClientHello without SNI"),
+        InspectStatus::Complete(ClientHelloInfo {
+            sni: None,
+            tls_version: 0x0303,
+        })
+    );
+}
+
+#[test]
+fn inspects_large_post_quantum_and_multi_record_client_hello_across_every_prefix() {
+    // Split even the 4-byte handshake header (2 bytes in record #1, 40 bytes in #2, rest in #3)
+    let handshake =
+        build_client_hello_handshake([0x03, 0x03], Some(b"Multi-Record.Horoshop.UA"), 3_000);
+    let wire = wrap_handshake_records(&handshake, &[2, 40]);
+
+    for n in 0..wire.len() {
+        match inspect_client_hello(&wire[..n]).expect("valid prefix") {
+            InspectStatus::Incomplete { min_needed } => {
+                let needed = min_needed.expect("min_needed hint should be present");
+                assert!(
+                    needed > n && needed <= wire.len(),
+                    "at n={n}, expected {n} < min_needed ({needed}) <= {}",
+                    wire.len()
+                );
+            }
+            InspectStatus::Complete(_) => {
+                panic!("unexpected Complete at partial prefix n={n}/{}", wire.len());
+            }
+        }
+    }
+
+    assert_eq!(
+        inspect_client_hello(&wire).unwrap(),
+        InspectStatus::Complete(ClientHelloInfo {
+            sni: Some("Multi-Record.Horoshop.UA"),
+            tls_version: 0x0303,
+        })
+    );
+}
+
+#[test]
+fn rejects_invalid_sni_hostnames() {
+    let long_label = format!("{}.horoshop.ua", "a".repeat(64));
+    for bad in [
+        b"".as_slice(),
+        b"shop.ua.".as_slice(),
+        b".shop.ua".as_slice(),
+        b"shop..horoshop.ua".as_slice(),
+        b"shop.ua/admin".as_slice(),
+        long_label.as_bytes(),
+    ] {
+        let wire = build_client_hello_record(Some(bad), 0);
+        assert_eq!(
+            inspect_client_hello(&wire),
+            Err(HelloError::InvalidSni),
+            "expected InvalidSni for {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+#[test]
+fn rejects_non_tls_immediately_even_on_short_buffer() {
+    assert_eq!(inspect_client_hello(b"G"), Err(HelloError::NotTlsHandshake));
+    assert_eq!(
+        inspect_client_hello(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+        Err(HelloError::NotTlsHandshake)
+    );
+    assert_eq!(
+        inspect_client_hello(&[0x16, 0x04]),
+        Err(HelloError::NotTlsHandshake)
+    );
+    assert_eq!(
+        inspect_client_hello(&[0x16, 0x03, 0x05]),
+        Err(HelloError::NotTlsHandshake)
+    );
+}
+
+#[test]
+fn rejects_oversized_and_excessively_fragmented_records() {
+    // Record payload > 16_384
+    let oversized_rec = [0x16, 0x03, 0x01, 0x40, 0x01, 0x01];
+    assert_eq!(
+        inspect_client_hello(&oversized_rec),
+        Err(HelloError::RecordTooLarge)
+    );
+
+    // Handshake claiming 40_000 bytes (> 32_768)
+    let mut huge_hs = vec![TLS_CONTENT_TYPE_HANDSHAKE, 0x03, 0x01, 0x00, 0x08];
+    huge_hs.extend_from_slice(&[TLS_HANDSHAKE_CLIENT_HELLO, 0x00, 0x9C, 0x40, 0, 0, 0, 0]);
+    assert_eq!(
+        inspect_client_hello(&huge_hs),
+        Err(HelloError::RecordTooLarge)
+    );
+
+    // Non-handshake second record mid-ClientHello
+    let handshake = build_client_hello_handshake([0x03, 0x03], Some(b"bad.horoshop.ua"), 0);
+    let mut bad_second = wrap_handshake_records(&handshake[..10], &[10]);
+    bad_second.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4]);
+    assert_eq!(
+        inspect_client_hello(&bad_second),
+        Err(HelloError::NotTlsHandshake)
+    );
+
+    // Exceeding MAX_HANDSHAKE_RECORDS (9 records of 10 bytes each)
+    let fragmented = wrap_handshake_records(&handshake, &[10; 9]);
+    assert_eq!(
+        inspect_client_hello(&fragmented),
+        Err(HelloError::MalformedHandshake)
+    );
+}
+
+#[test]
+fn error_display_and_std_error_work() {
+    for err in [
+        HelloError::NotTlsHandshake,
+        HelloError::RecordTooLarge,
+        HelloError::MalformedHandshake,
+        HelloError::InvalidSni,
+    ] {
+        let dyn_err: &dyn std::error::Error = &err;
+        assert!(!dyn_err.to_string().is_empty());
+    }
+}

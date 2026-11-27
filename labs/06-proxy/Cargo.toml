@@ -8,8 +8,13 @@ unsafe_code = "forbid"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time"] }
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 http-body-util = "0.1"
 bytes = "1"
 arc-swap = "1"
+imbl = "7.0.2"
+uuid = { version = "1.29.3", features = ["v4"] }
+rustls-pki-types = "1.16.0"
+proxy-v2 = { workspace = true }
+tls-hello = { workspace = true }

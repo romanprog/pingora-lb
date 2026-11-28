@@ -1,5 +1,6 @@
 //! Black-box integration tests exercising only the public `tls_hello` crate API.
 
+use std::sync::Arc;
 use tls_hello::{ClientHelloInfo, HelloError, InspectStatus, inspect_client_hello};
 
 const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
@@ -84,7 +85,7 @@ fn build_client_hello_record(sni: Option<&[u8]>, dummy_padding_len: usize) -> Ve
 }
 
 #[test]
-fn inspects_single_record_client_hello_zero_copy() {
+fn inspects_single_record_client_hello() {
     let mut wire = build_client_hello_record(Some(b"Shop-123.Horoshop.UA"), 0);
     wire.extend_from_slice(b"TRAILING_PIPELINED_BYTES");
 
@@ -92,21 +93,23 @@ fn inspects_single_record_client_hello_zero_copy() {
     assert_eq!(
         status,
         InspectStatus::Complete(ClientHelloInfo {
-            sni: Some(std::borrow::Cow::Borrowed("Shop-123.Horoshop.UA")),
+            sni: Arc::from("Shop-123.Horoshop.UA"),
             tls_version: 0x0303,
         })
     );
 }
 
 #[test]
-fn inspects_client_hello_without_sni() {
-    let wire = build_client_hello_record(None, 0);
+fn rejects_client_hello_without_sni() {
+    // 1. Legacy ClientHello with no extensions block at all
+    let no_ext = build_client_hello_record(None, 0);
+    assert_eq!(inspect_client_hello(&no_ext), Err(HelloError::MissingSni));
+
+    // 2. ClientHello with other extensions (padding) but no SNI extension
+    let ext_without_sni = build_client_hello_record(None, 16);
     assert_eq!(
-        inspect_client_hello(&wire).expect("valid ClientHello without SNI"),
-        InspectStatus::Complete(ClientHelloInfo {
-            sni: None,
-            tls_version: 0x0303,
-        })
+        inspect_client_hello(&ext_without_sni),
+        Err(HelloError::MissingSni)
     );
 }
 
@@ -136,7 +139,7 @@ fn inspects_large_post_quantum_and_multi_record_client_hello_across_every_prefix
     assert_eq!(
         inspect_client_hello(&wire).unwrap(),
         InspectStatus::Complete(ClientHelloInfo {
-            sni: Some(std::borrow::Cow::Borrowed("Multi-Record.Horoshop.UA")),
+            sni: Arc::from("Multi-Record.Horoshop.UA"),
             tls_version: 0x0303,
         })
     );
@@ -221,6 +224,7 @@ fn error_display_and_std_error_work() {
         HelloError::RecordTooLarge,
         HelloError::MalformedHandshake,
         HelloError::InvalidSni,
+        HelloError::MissingSni,
     ] {
         let dyn_err: &dyn std::error::Error = &err;
         assert!(!dyn_err.to_string().is_empty());

@@ -19,9 +19,7 @@ pub const MAX_TLS_RECORD_PAYLOAD: usize = 16_384;
 /// Maximum consecutive `TLS` handshake records permitted for a single `ClientHello`.
 pub const MAX_HANDSHAKE_RECORDS: usize = 8;
 
-pub(crate) fn inspect_records(
-    buf: &[u8],
-) -> Result<InspectStatus<ClientHelloInfo<'_>>, HelloError> {
+pub(crate) fn inspect_records(buf: &[u8]) -> Result<InspectStatus<ClientHelloInfo>, HelloError> {
     let mut records: [&[u8]; MAX_HANDSHAKE_RECORDS] = [&[]; MAX_HANDSHAKE_RECORDS];
     let mut record_count: usize = 0;
     let mut total_payload: usize = 0;

@@ -4,7 +4,7 @@ use crate::ClientHelloInfo;
 use crate::error::HelloError;
 use crate::extensions::{self, TLS_EXT_SERVER_NAME};
 use crate::wire::RecordCursor;
-use std::borrow::Cow;
+use std::sync::Arc;
 
 pub(crate) const TLS_HANDSHAKE_HEADER_LEN: usize = 4;
 pub(crate) const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
@@ -25,10 +25,10 @@ pub(crate) fn parse_total_len(header: [u8; 4]) -> Result<usize, HelloError> {
     Ok(total)
 }
 
-pub(crate) fn parse_client_hello<'a>(
-    chunks: &[&'a [u8]],
+pub(crate) fn parse_client_hello(
+    chunks: &[&[u8]],
     hs_total: usize,
-) -> Result<ClientHelloInfo<'a>, HelloError> {
+) -> Result<ClientHelloInfo, HelloError> {
     let mut hs_cursor = RecordCursor::new(chunks, hs_total);
 
     let msg_type = hs_cursor.read_u8().ok_or(HelloError::MalformedHandshake)?;
@@ -71,12 +71,9 @@ pub(crate) fn parse_client_hello<'a>(
         .skip(compression_len)
         .ok_or(HelloError::MalformedHandshake)?;
 
-    // Extensions block is optional in legacy TLS
+    // Extensions block is optional in legacy TLS; reject since SNI is required.
     if cursor.is_empty() {
-        return Ok(ClientHelloInfo {
-            sni: None,
-            tls_version,
-        });
+        return Err(HelloError::MissingSni);
     }
 
     let extensions_len = usize::from(cursor.read_u16().ok_or(HelloError::MalformedHandshake)?);
@@ -87,7 +84,8 @@ pub(crate) fn parse_client_hello<'a>(
         return Err(HelloError::MalformedHandshake);
     }
 
-    let mut sni: Option<Cow<str>> = None;
+    let mut sni: Option<Arc<str>> = None;
+
     while !ext_cursor.is_empty() {
         let ext_type = ext_cursor
             .read_u16()
@@ -102,10 +100,14 @@ pub(crate) fn parse_client_hello<'a>(
             .ok_or(HelloError::MalformedHandshake)?;
 
         if ext_type == TLS_EXT_SERVER_NAME {
-            sni = extensions::parse_server_name(ext_data)?;
-            break;
+            if sni.is_some() {
+                // RFC 8446 §4.2: duplicate extensions are illegal (prevents SNI smuggling!)
+                return Err(HelloError::MalformedHandshake);
+            }
+            sni = Some(extensions::parse_server_name(ext_data)?);
         }
     }
 
+    let sni = sni.ok_or(HelloError::MissingSni)?;
     Ok(ClientHelloInfo { sni, tls_version })
 }

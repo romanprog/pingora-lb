@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::router::{DynamicRouter, RouteOp, RoutingTable, ShopConfig};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::header::HOST;
@@ -14,7 +15,11 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use tokio::net::TcpListener;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+
+use tls_hello::{ClientHelloInfo, HelloError, InspectStatus, inspect_client_hello};
+
 // Shared server state (lives for the entire lifetime of the process).
 struct AppState {
     started_at: Instant,
@@ -140,4 +145,46 @@ fn extract_host<B>(req: &Request<B>) -> Option<&str> {
     }
     let raw = req.headers().get(HOST)?.to_str().ok()?;
     Some(raw.split_once(':').map_or(raw, |(h, _)| h))
+}
+/// Reads from `stream` into `buf` until a full `ClientHello` arrives (without consuming `buf`).
+async fn read_until_client_hello<'a>(
+    stream: &mut TcpStream,
+    buf: &'a mut BytesMut,
+) -> Result<ClientHelloInfo<'a>, String> {
+    // Note: in Rust, looping while returning a borrow of `buf` requires splitting the loop:
+    // 1. Loop until `inspect_client_hello` confirms all bytes are in `buf`.
+    // 2. Call `inspect_client_hello` one last time on the final `buf` (or return owned data).
+    loop {
+        match inspect_client_hello(buf) {
+            Ok(InspectStatus::Complete(info)) => break,
+            Ok(InspectStatus::Incomplete { min_needed }) => {
+                if let Some(target) = min_needed
+                    && target > buf.capacity()
+                {
+                    buf.reserve(target - buf.len());
+                }
+
+                let n = stream
+                    .read_buf(buf)
+                    .await
+                    .map_err(|e| format!("socket read error: {e}"))?;
+
+                if n == 0 {
+                    return Err("client closed connection before finishing ClientHello".into());
+                }
+            }
+            Err(HelloError::NotTlsHandshake) => {
+                return Err("plain HTTP or non-TLS traffic on TLS port".into());
+            }
+            Err(e) => {
+                return Err(format!("invalid ClientHello: {e}"));
+            }
+        }
+    }
+
+    // Buffer now holds the complete ClientHello — extract the zero-copy view:
+    match inspect_client_hello(buf) {
+        Ok(InspectStatus::Complete(info)) => Ok(info),
+        _ => unreachable!("loop above only breaks on Complete"),
+    }
 }

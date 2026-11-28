@@ -18,11 +18,11 @@ mod extensions;
 mod handshake;
 mod record;
 mod wire;
-
 pub use error::HelloError;
 pub use extensions::MAX_SNI_LEN;
 pub use handshake::MAX_CLIENT_HELLO_HANDSHAKE_BYTES;
 pub use record::{MAX_HANDSHAKE_RECORDS, MAX_TLS_RECORD_PAYLOAD};
+use std::sync::Arc;
 
 /// Incremental inspection outcome for a non-consuming pre-SSL parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,14 +33,9 @@ pub enum InspectStatus<T> {
 
 /// Zero-copy view of a `TLS` `ClientHello` borrowing directly from the input buffer `'a`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientHelloInfo<'a> {
-    /// Validated ASCII `SNI` hostname as sent on the wire (case preserved for zero-copy borrowing),
-    /// or `None` if the `ClientHello` omitted the `server_name` extension.
-    pub sni: Option<&'a str>,
-    // Future-proof hooks for JA3/JA4 fingerprinting without changing the parser architecture:
+pub struct ClientHelloInfo {
+    pub sni: Arc<str>,
     pub tls_version: u16,
-    // pub cipher_suites_raw: &'a [u8],
-    // pub extensions_raw: &'a [u8],
 }
 
 /// Inspects a `TLS` `ClientHello` without consuming bytes (the full buffer must still be passed to `rustls`).
@@ -48,8 +43,12 @@ pub struct ClientHelloInfo<'a> {
 /// Fails fast on non-TLS prefixes (e.g. plaintext HTTP) even before 5 bytes arrive.
 /// Returns [`InspectStatus::Incomplete`] with a lower-bound `min_needed` hint whenever
 /// more bytes are required from the socket.
-pub fn inspect_client_hello(buf: &[u8]) -> Result<InspectStatus<ClientHelloInfo<'_>>, HelloError> {
+pub fn inspect_client_hello(buf: &[u8]) -> Result<InspectStatus<ClientHelloInfo>, HelloError> {
     record::inspect_records(buf)
+}
+
+pub fn is_valid_fqdn(s: &str) -> Result<(), HelloError> {
+    extensions::validate_sni(s)
 }
 
 === src/error.rs ===
@@ -62,6 +61,7 @@ pub enum HelloError {
     RecordTooLarge,
     MalformedHandshake,
     InvalidSni,
+    MissingSni,
 }
 
 impl fmt::Display for HelloError {
@@ -73,6 +73,7 @@ impl fmt::Display for HelloError {
             Self::RecordTooLarge => write!(f, "TLS record or ClientHello exceeds maximum size"),
             Self::MalformedHandshake => write!(f, "malformed TLS ClientHello handshake structure"),
             Self::InvalidSni => write!(f, "SNI extension contains an invalid DNS hostname"),
+            Self::MissingSni => write!(f, "ClientHello is missing SNI extension"),
         }
     }
 }
@@ -250,9 +251,7 @@ pub const MAX_TLS_RECORD_PAYLOAD: usize = 16_384;
 /// Maximum consecutive `TLS` handshake records permitted for a single `ClientHello`.
 pub const MAX_HANDSHAKE_RECORDS: usize = 8;
 
-pub(crate) fn inspect_records(
-    buf: &[u8],
-) -> Result<InspectStatus<ClientHelloInfo<'_>>, HelloError> {
+pub(crate) fn inspect_records(buf: &[u8]) -> Result<InspectStatus<ClientHelloInfo>, HelloError> {
     let mut records: [&[u8]; MAX_HANDSHAKE_RECORDS] = [&[]; MAX_HANDSHAKE_RECORDS];
     let mut record_count: usize = 0;
     let mut total_payload: usize = 0;
@@ -394,10 +393,10 @@ pub(crate) fn parse_total_len(header: [u8; 4]) -> Result<usize, HelloError> {
     Ok(total)
 }
 
-pub(crate) fn parse_client_hello<'a>(
-    chunks: &[&'a [u8]],
+pub(crate) fn parse_client_hello(
+    chunks: &[&[u8]],
     hs_total: usize,
-) -> Result<ClientHelloInfo<'a>, HelloError> {
+) -> Result<ClientHelloInfo, HelloError> {
     let mut hs_cursor = RecordCursor::new(chunks, hs_total);
 
     let msg_type = hs_cursor.read_u8().ok_or(HelloError::MalformedHandshake)?;
@@ -441,11 +440,9 @@ pub(crate) fn parse_client_hello<'a>(
         .ok_or(HelloError::MalformedHandshake)?;
 
     // Extensions block is optional in legacy TLS
+    // Dont support, return error MissingSni
     if cursor.is_empty() {
-        return Ok(ClientHelloInfo {
-            sni: None,
-            tls_version,
-        });
+        return Err(HelloError::MissingSni);
     }
 
     let extensions_len = usize::from(cursor.read_u16().ok_or(HelloError::MalformedHandshake)?);
@@ -456,7 +453,6 @@ pub(crate) fn parse_client_hello<'a>(
         return Err(HelloError::MalformedHandshake);
     }
 
-    let mut sni: Option<&'a str> = None;
     while !ext_cursor.is_empty() {
         let ext_type = ext_cursor
             .read_u16()
@@ -471,12 +467,12 @@ pub(crate) fn parse_client_hello<'a>(
             .ok_or(HelloError::MalformedHandshake)?;
 
         if ext_type == TLS_EXT_SERVER_NAME {
-            sni = extensions::parse_server_name(ext_data)?;
-            break;
+            let sni = extensions::parse_server_name(ext_data)?;
+            return Ok(ClientHelloInfo { sni, tls_version });
         }
     }
 
-    Ok(ClientHelloInfo { sni, tls_version })
+    Err(HelloError::MissingSni)
 }
 
 === src/extensions.rs ===
@@ -489,18 +485,15 @@ pub(crate) fn parse_client_hello<'a>(
 use crate::error::HelloError;
 use crate::wire::RecordCursor;
 use rustls_pki_types::DnsName;
+use std::sync::Arc;
 
 pub(crate) const TLS_EXT_SERVER_NAME: u16 = 0x0000;
 const SNI_NAME_TYPE_HOST_NAME: u8 = 0x00;
 
 /// Maximum valid `DNS` `FQDN` length per `RFC 1035` (`253` ASCII characters).
 pub const MAX_SNI_LEN: usize = 253;
-/// Maximum single `DNS` label length per `RFC 1035` (`63` ASCII characters).
-const MAX_DNS_LABEL_LEN: usize = 63;
 
-pub(crate) fn parse_server_name<'a>(
-    mut cursor: RecordCursor<'a, '_>,
-) -> Result<Option<&'a str>, HelloError> {
+pub(crate) fn parse_server_name(mut cursor: RecordCursor) -> Result<Arc<str>, HelloError> {
     let list_len = usize::from(cursor.read_u16().ok_or(HelloError::MalformedHandshake)?);
     if list_len == 0 {
         return Err(HelloError::MalformedHandshake);
@@ -523,10 +516,28 @@ pub(crate) fn parse_server_name<'a>(
         );
 
         if name_type == SNI_NAME_TYPE_HOST_NAME {
-            let name_bytes = list_cursor
-                .read_contiguous_slice(name_len)
-                .ok_or(HelloError::MalformedHandshake)?;
-            return Ok(Some(validate_sni(name_bytes)?));
+            if name_len == 0 || name_len > MAX_SNI_LEN {
+                return Err(HelloError::InvalidSni);
+            }
+
+            // Fast path (99.99%): SNI sits inside a single TLS record -> zero-copy!
+            if let Some(contiguous) = list_cursor.read_contiguous_slice(name_len) {
+                let s = std::str::from_utf8(contiguous).map_err(|_| HelloError::InvalidSni)?;
+                validate_sni(s)?;
+                return Ok(Arc::from(s));
+            }
+
+            // Slow path: SNI is split across TLS records (anti-DPI fragmentation).
+            let mut stack_buf = [0u8; MAX_SNI_LEN];
+            for b in &mut stack_buf[..name_len] {
+                *b = list_cursor
+                    .read_u8()
+                    .ok_or(HelloError::MalformedHandshake)?;
+            }
+            let s =
+                std::str::from_utf8(&stack_buf[..name_len]).map_err(|_| HelloError::InvalidSni)?;
+            validate_sni(s)?;
+            return Ok(Arc::from(s));
         }
 
         list_cursor
@@ -534,15 +545,14 @@ pub(crate) fn parse_server_name<'a>(
             .ok_or(HelloError::MalformedHandshake)?;
     }
 
-    Ok(None)
+    Err(HelloError::MissingSni)
 }
 
-fn validate_sni(raw: &[u8]) -> Result<&str, HelloError> {
-    let s = std::str::from_utf8(raw).map_err(|_| HelloError::InvalidSni)?;
+pub(crate) fn validate_sni(s: &str) -> Result<(), HelloError> {
     if s.ends_with('.') || !s.contains('.') || DnsName::try_from(s).is_err() {
         return Err(HelloError::InvalidSni);
     }
-    Ok(s)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -551,31 +561,52 @@ mod tests {
 
     #[test]
     fn validates_rfc1035_hostnames() {
-        assert_eq!(
-            validate_sni(b"Shop-123.Horoshop.UA"),
-            Ok("Shop-123.Horoshop.UA")
-        );
-        assert_eq!(validate_sni(b"a_b.example.com"), Ok("a_b.example.com"));
+        assert_eq!(validate_sni("Shop-123.Horoshop.UA"), Ok(()));
+        assert_eq!(validate_sni("a_b.example.com"), Ok(()));
 
-        let max_label = "a".repeat(63);
-        assert_eq!(validate_sni(max_label.as_bytes()), Ok(max_label.as_str()));
+        let max_label = format!("{}.com", "a".repeat(63));
+        assert_eq!(validate_sni(&max_label), Ok(()));
 
-        let too_long_label = "a".repeat(64);
-        assert_eq!(
-            validate_sni(too_long_label.as_bytes()),
-            Err(HelloError::InvalidSni)
-        );
-        assert_eq!(validate_sni(b""), Err(HelloError::InvalidSni));
-        assert_eq!(validate_sni(b".leading.dot"), Err(HelloError::InvalidSni));
-        assert_eq!(validate_sni(b"trailing.dot."), Err(HelloError::InvalidSni));
-        assert_eq!(validate_sni(b"empty..label"), Err(HelloError::InvalidSni));
-        assert_eq!(validate_sni(b"bad/char.com"), Err(HelloError::InvalidSni));
+        let too_long_label = format!("{}.com", "a".repeat(64));
+        assert_eq!(validate_sni(&too_long_label), Err(HelloError::InvalidSni));
+
+        assert_eq!(validate_sni(""), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("localhost"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("127.0.0.1"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("::1"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni(".leading.dot"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("trailing.dot."), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("empty..label"), Err(HelloError::InvalidSni));
+        assert_eq!(validate_sni("bad/char.com"), Err(HelloError::InvalidSni));
+    }
+
+    #[test]
+    fn parses_contiguous_sni_borrowed_and_split_sni_owned() {
+        // Extension payload: list_len (2) + host_name type (1) + name_len (2) + "shop.horoshop.ua" (16)
+        let host = b"shop.horoshop.ua";
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&u16::try_from(1 + 2 + host.len()).unwrap().to_be_bytes());
+        ext.push(SNI_NAME_TYPE_HOST_NAME);
+        ext.extend_from_slice(&u16::try_from(host.len()).unwrap().to_be_bytes());
+        ext.extend_from_slice(host);
+
+        // Fast path: single contiguous slice -> Cow::Borrowed
+        let single_chunk = [ext.as_slice()];
+        let borrowed = parse_server_name(RecordCursor::new(&single_chunk, ext.len()));
+        assert_eq!(borrowed.as_deref(), Ok("shop.horoshop.ua"));
+
+        // Slow path: TLS record boundary splits right in the middle of the SNI hostname -> Cow::Owned
+        let split_at = ext.len() - 6;
+        let split_chunks = [&ext[..split_at], &ext[split_at..]];
+        let owned = parse_server_name(RecordCursor::new(&split_chunks, ext.len()));
+        assert_eq!(owned.as_deref(), Ok("shop.horoshop.ua"));
     }
 }
 
 === tests/client_hello.rs ===
 //! Black-box integration tests exercising only the public `tls_hello` crate API.
 
+use std::sync::Arc;
 use tls_hello::{ClientHelloInfo, HelloError, InspectStatus, inspect_client_hello};
 
 const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
@@ -668,21 +699,23 @@ fn inspects_single_record_client_hello_zero_copy() {
     assert_eq!(
         status,
         InspectStatus::Complete(ClientHelloInfo {
-            sni: Some("Shop-123.Horoshop.UA"),
+            sni: Arc::from("Shop-123.Horoshop.UA"),
             tls_version: 0x0303,
         })
     );
 }
 
 #[test]
-fn inspects_client_hello_without_sni() {
-    let wire = build_client_hello_record(None, 0);
+fn rejects_client_hello_without_sni() {
+    // 1. Legacy ClientHello with no extensions block at all
+    let no_ext = build_client_hello_record(None, 0);
+    assert_eq!(inspect_client_hello(&no_ext), Err(HelloError::MissingSni));
+
+    // 2. ClientHello with other extensions (padding) but no SNI extension
+    let ext_without_sni = build_client_hello_record(None, 16);
     assert_eq!(
-        inspect_client_hello(&wire).expect("valid ClientHello without SNI"),
-        InspectStatus::Complete(ClientHelloInfo {
-            sni: None,
-            tls_version: 0x0303,
-        })
+        inspect_client_hello(&ext_without_sni),
+        Err(HelloError::MissingSni)
     );
 }
 
@@ -712,7 +745,7 @@ fn inspects_large_post_quantum_and_multi_record_client_hello_across_every_prefix
     assert_eq!(
         inspect_client_hello(&wire).unwrap(),
         InspectStatus::Complete(ClientHelloInfo {
-            sni: Some("Multi-Record.Horoshop.UA"),
+            sni: Arc::from("Multi-Record.Horoshop.UA"),
             tls_version: 0x0303,
         })
     );
@@ -797,6 +830,7 @@ fn error_display_and_std_error_work() {
         HelloError::RecordTooLarge,
         HelloError::MalformedHandshake,
         HelloError::InvalidSni,
+        HelloError::MissingSni,
     ] {
         let dyn_err: &dyn std::error::Error = &err;
         assert!(!dyn_err.to_string().is_empty());

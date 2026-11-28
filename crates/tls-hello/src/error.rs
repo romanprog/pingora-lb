@@ -7,6 +7,7 @@ pub enum HelloError {
     RecordTooLarge,
     MalformedHandshake,
     InvalidSni,
+    MissingSni,
 }
 
 impl fmt::Display for HelloError {
@@ -18,6 +19,7 @@ impl fmt::Display for HelloError {
             Self::RecordTooLarge => write!(f, "TLS record or ClientHello exceeds maximum size"),
             Self::MalformedHandshake => write!(f, "malformed TLS ClientHello handshake structure"),
             Self::InvalidSni => write!(f, "SNI extension contains an invalid DNS hostname"),
+            Self::MissingSni => write!(f, "ClientHello is missing SNI extension"),
         }
     }
 }

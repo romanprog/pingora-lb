@@ -527,20 +527,23 @@ fn seed_sandbox_data(config: &ConfigManager) -> Result<(), Box<dyn std::error::E
         ["example.com", "*.example.com"],
     )?;
 
-    config.apply_delta_batch([
-        VersionedOp {
-            version: 100_040,
-            op: ConfigOp::Route(RouteOp::Upsert(shop)),
-        },
-        VersionedOp {
-            version: 100_041,
-            op: ConfigOp::Cert(CertOp::Upsert(cert_entry)),
-        },
-        VersionedOp {
-            version: 100_042,
-            op: ConfigOp::VersionUpdateOnly,
-        },
-    ])?;
+    config.apply_delta_batch(
+        Option::from(100_039),
+        [
+            VersionedOp {
+                version: 100_040,
+                op: ConfigOp::Route(RouteOp::Upsert(shop)),
+            },
+            VersionedOp {
+                version: 100_041,
+                op: ConfigOp::Cert(CertOp::Upsert(cert_entry)),
+            },
+            VersionedOp {
+                version: 100_042,
+                op: ConfigOp::VersionUpdateOnly,
+            },
+        ],
+    )?;
 
     Ok(())
 }

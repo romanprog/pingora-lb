@@ -3,7 +3,8 @@ use std::fmt;
 use std::sync::Arc;
 use tls_hello;
 
-use imbl::HashMap;
+use imbl::HashMap as ImHashMap;
+use std::collections::HashMap as StdHashMap; // Or `ahash::AHashMap` for even faster lookups
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -114,11 +115,12 @@ pub enum RouteOp {
     Remove(Uuid),
 }
 
-// Cloning RoutingTable is O(1) — it only copies two root pointers of the HAMT trees.
 #[derive(Debug, Default, Clone)]
 pub struct RoutingTable {
-    by_domain: HashMap<Domain, Arc<ShopConfig>>,
-    by_id: HashMap<Uuid, Arc<ShopConfig>>,
+    /// Source of truth: persistent map (`Clone` is O(1)).
+    by_id: ImHashMap<Uuid, Arc<ShopConfig>>,
+    /// Derived read-only lookup index wrapped in `Arc` (`Clone` is O(1), lookup is flat O(1)).
+    by_domain: Arc<StdHashMap<Domain, Arc<ShopConfig>>>,
 }
 
 impl RoutingTable {
@@ -139,42 +141,39 @@ impl RoutingTable {
         let lower = host.to_ascii_lowercase();
         self.by_domain.get(lower.as_str()).cloned()
     }
-
-    pub fn upsert(&mut self, shop: ShopConfig) -> Result<(), RouteError> {
+    // Stage A (inside batch): mutate ONLY `by_id` in ANY order! Zero order dependencies!
+    pub fn stage_upsert(&mut self, shop: ShopConfig) -> Result<(), RouteError> {
         if shop.domains.is_empty() {
             return Err(RouteError::EmptyDomainList {
                 shop_uuid: shop.uuid,
             });
         }
-
-        // Phase 1: Check conflicts (all `Domain`s are already validated & lowercase!)
-        for domain in &shop.domains {
-            if let Some(found) = self.owner_of(domain)
-                && found.uuid != shop.uuid
-            {
-                return Err(RouteError::DomainsConflict {
-                    existing_shop: found.uuid,
-                    shop_uuid: shop.uuid,
-                    domain: domain.clone(),
-                });
-            }
-        }
-
-        // Phase 2: Commit
-        self.remove(shop.uuid);
-        let shop = Arc::new(shop);
-        for domain in &shop.domains {
-            self.by_domain.insert(domain.clone(), Arc::clone(&shop));
-        }
-        self.by_id.insert(shop.uuid, shop);
+        self.by_id.insert(shop.uuid, Arc::new(shop));
         Ok(())
     }
 
-    pub fn remove(&mut self, shop_id: Uuid) {
-        if let Some(old_shop) = self.by_id.remove(&shop_id) {
-            for domain in &old_shop.domains {
-                self.by_domain.remove(domain);
+    pub fn stage_remove(&mut self, shop_id: Uuid) {
+        self.by_id.remove(&shop_id);
+    }
+
+    // Stage B (called ONCE at the end of `apply_delta_batch` if any route changed):
+    // Rebuilds flat index AND validates global domain uniqueness in one pass!
+    pub fn rebuild_and_validate(&mut self) -> Result<(), RouteError> {
+        let mut index = StdHashMap::with_capacity(self.by_id.len() * 2);
+
+        for shop in self.by_id.values() {
+            for domain in &shop.domains {
+                if let Some(existing) = index.insert(domain.clone(), Arc::clone(shop)) {
+                    return Err(RouteError::DomainsConflict {
+                        existing_shop: existing.uuid,
+                        shop_uuid: shop.uuid,
+                        domain: domain.clone(),
+                    });
+                }
             }
         }
+
+        self.by_domain = Arc::new(index);
+        Ok(())
     }
 }

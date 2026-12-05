@@ -1,10 +1,9 @@
 use std::borrow::Borrow;
+use std::collections::HashMap as StdHashMap;
 use std::fmt;
 use std::sync::Arc;
-use tls_hello;
 
 use imbl::HashMap as ImHashMap;
-use std::collections::HashMap as StdHashMap; // Or `ahash::AHashMap` for even faster lookups
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -87,7 +86,7 @@ pub struct ShopConfig {
 }
 
 impl ShopConfig {
-    /// Parses raw domain strings into validated, lowercase `Domain` instances.
+    /// Parses raw domain strings into validated, deduplicated, lowercase `Domain` instances.
     pub fn try_new<'a>(
         uuid: Uuid,
         raw_domains: impl IntoIterator<Item = &'a str>,
@@ -98,7 +97,9 @@ impl ShopConfig {
                 shop_uuid: uuid,
                 domain: Arc::from(raw),
             })?;
-            domains.push(domain);
+            if !domains.contains(&domain) {
+                domains.push(domain);
+            }
         }
 
         if domains.is_empty() {
@@ -128,20 +129,16 @@ impl RoutingTable {
         self.by_id.get(shop_id).cloned()
     }
 
-    fn owner_of(&self, domain: &Domain) -> Option<&ShopConfig> {
-        self.by_domain.get(domain).map(Arc::as_ref)
-    }
-
     pub fn find_by_host(&self, host: &str) -> Option<Arc<ShopConfig>> {
         if host.bytes().all(|b| !b.is_ascii_uppercase()) {
-            // `Borrow<str>` on `Domain` works right here!
             return self.by_domain.get(host).cloned();
         }
 
         let lower = host.to_ascii_lowercase();
         self.by_domain.get(lower.as_str()).cloned()
     }
-    // Stage A (inside batch): mutate ONLY `by_id` in ANY order! Zero order dependencies!
+
+    /// Stage A (inside batch): mutate ONLY `by_id` in ANY order! Zero order dependencies!
     pub fn stage_upsert(&mut self, shop: ShopConfig) -> Result<(), RouteError> {
         if shop.domains.is_empty() {
             return Err(RouteError::EmptyDomainList {
@@ -156,14 +153,16 @@ impl RoutingTable {
         self.by_id.remove(&shop_id);
     }
 
-    // Stage B (called ONCE at the end of `apply_delta_batch` if any route changed):
-    // Rebuilds flat index AND validates global domain uniqueness in one pass!
+    /// Stage B (called ONCE at the end of `apply_delta_batch` if any route changed):
+    /// Rebuilds flat index AND validates global domain uniqueness in one pass!
     pub fn rebuild_and_validate(&mut self) -> Result<(), RouteError> {
         let mut index = StdHashMap::with_capacity(self.by_id.len() * 2);
 
         for shop in self.by_id.values() {
             for domain in &shop.domains {
-                if let Some(existing) = index.insert(domain.clone(), Arc::clone(shop)) {
+                if let Some(existing) = index.insert(domain.clone(), Arc::clone(shop))
+                    && existing.uuid != shop.uuid
+                {
                     return Err(RouteError::DomainsConflict {
                         existing_shop: existing.uuid,
                         shop_uuid: shop.uuid,

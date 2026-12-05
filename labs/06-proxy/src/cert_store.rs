@@ -1,11 +1,12 @@
 use std::fmt;
 use std::sync::Arc;
 
-use imbl::HashMap;
+use imbl::HashMap as ImHashMap;
 use rustls::crypto::ring::default_provider;
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use std::collections::HashMap as StdHashMap;
 use uuid::Uuid;
 
 use crate::router::Domain;
@@ -182,12 +183,12 @@ pub enum CertOp {
     Remove(Uuid),
 }
 
-/// Persistent HAMT certificate index — `Clone` is `O(1)`.
+/// Certificate store: `by_id` is the persistent source of truth; `by_exact` and `by_wildcard` are flat O(1) lookup indexes.
 #[derive(Debug, Default, Clone)]
 pub struct CertTable {
-    by_exact: HashMap<Domain, Arc<CertEntry>>,
-    by_wildcard: HashMap<Domain, Arc<CertEntry>>,
-    by_id: HashMap<Uuid, Arc<CertEntry>>,
+    by_id: ImHashMap<Uuid, Arc<CertEntry>>,
+    by_exact: Arc<StdHashMap<Domain, Arc<CertEntry>>>,
+    by_wildcard: Arc<StdHashMap<Domain, Arc<CertEntry>>>,
 }
 
 impl CertTable {
@@ -215,63 +216,59 @@ impl CertTable {
         self.by_wildcard.get(parent).cloned()
     }
 
-    pub fn upsert(&mut self, entry: CertEntry) -> Result<(), CertError> {
+    pub fn stage_upsert(&mut self, entry: CertEntry) -> Result<(), CertError> {
         if entry.patterns.is_empty() {
             return Err(CertError::EmptyDomainList {
                 cert_uuid: entry.uuid,
             });
         }
-
-        // Phase 1: Check conflicts against OTHER certificates
-        for pat in &entry.patterns {
-            let existing = match pat {
-                CertPattern::Exact(d) => self.by_exact.get(d),
-                CertPattern::Wildcard(base) => self.by_wildcard.get(base),
-            };
-            if let Some(found) = existing
-                && found.uuid != entry.uuid
-            {
-                return Err(CertError::DomainsConflict {
-                    existing_cert: found.uuid,
-                    cert_uuid: entry.uuid,
-                    pattern: pat.clone(),
-                });
-            }
-        }
-
-        // Phase 2: Clean old bindings for this UUID (in case SAN list changed) & insert new ones
-        self.remove(entry.uuid);
-        let entry = Arc::new(entry);
-        for pat in &entry.patterns {
-            match pat {
-                CertPattern::Exact(d) => {
-                    self.by_exact.insert(d.clone(), Arc::clone(&entry));
-                }
-                CertPattern::Wildcard(base) => {
-                    self.by_wildcard.insert(base.clone(), Arc::clone(&entry));
-                }
-            }
-        }
-        self.by_id.insert(entry.uuid, entry);
+        self.by_id.insert(entry.uuid, Arc::new(entry));
         Ok(())
     }
 
-    pub fn remove(&mut self, cert_id: Uuid) {
-        if let Some(old) = self.by_id.remove(&cert_id) {
-            for pat in &old.patterns {
+    pub fn stage_remove(&mut self, cert_id: Uuid) {
+        self.by_id.remove(&cert_id);
+    }
+
+    pub fn rebuild_and_validate(&mut self) -> Result<(), CertError> {
+        let mut exact_index = StdHashMap::with_capacity(self.by_id.len() * 2);
+        let mut wildcard_index = StdHashMap::new();
+
+        for entry in self.by_id.values() {
+            for pat in &entry.patterns {
                 match pat {
                     CertPattern::Exact(d) => {
-                        self.by_exact.remove(d);
+                        if let Some(existing) = exact_index.insert(d.clone(), Arc::clone(entry))
+                            && existing.uuid != entry.uuid
+                        {
+                            return Err(CertError::DomainsConflict {
+                                existing_cert: existing.uuid,
+                                cert_uuid: entry.uuid,
+                                pattern: pat.clone(),
+                            });
+                        }
                     }
                     CertPattern::Wildcard(base) => {
-                        self.by_wildcard.remove(base);
+                        if let Some(existing) =
+                            wildcard_index.insert(base.clone(), Arc::clone(entry))
+                            && existing.uuid != entry.uuid
+                        {
+                            return Err(CertError::DomainsConflict {
+                                existing_cert: existing.uuid,
+                                cert_uuid: entry.uuid,
+                                pattern: pat.clone(),
+                            });
+                        }
                     }
                 }
             }
         }
+
+        self.by_exact = Arc::new(exact_index);
+        self.by_wildcard = Arc::new(wildcard_index);
+        Ok(())
     }
 }
-
 /// Extracts `parent.tld` from `label.parent.tld` for RFC 6125 wildcard matching.
 /// Ensures `label` is non-empty and `parent` still contains at least one dot (never matches `*.com`).
 fn split_wildcard_parent(host: &str) -> Option<&str> {

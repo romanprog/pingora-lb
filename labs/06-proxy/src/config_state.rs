@@ -180,6 +180,9 @@ impl ConfigManager {
             return Err(err);
         }
 
+        let mut routes_dirty = false;
+        let mut certs_dirty = false;
+
         for step in ops {
             if step.version <= next.version {
                 return Err(ApplyError {
@@ -199,20 +202,24 @@ impl ConfigManager {
                             failed_version: step.version,
                             kind: ApplyErrorKind::Route(e),
                         })?;
+                    routes_dirty = true;
                 }
                 ConfigOp::Route(RouteOp::Remove(shop_id)) => {
                     Arc::make_mut(&mut next.routes).stage_remove(shop_id);
+                    routes_dirty = true;
                 }
                 ConfigOp::Cert(CertOp::Upsert(entry)) => {
                     Arc::make_mut(&mut next.certs)
-                        .upsert(entry)
+                        .stage_upsert(entry)
                         .map_err(|e| ApplyError {
                             failed_version: step.version,
                             kind: ApplyErrorKind::Cert(e),
                         })?;
+                    certs_dirty = true;
                 }
                 ConfigOp::Cert(CertOp::Remove(cert_id)) => {
-                    Arc::make_mut(&mut next.certs).remove(cert_id);
+                    Arc::make_mut(&mut next.certs).stage_remove(cert_id);
+                    certs_dirty = true;
                 }
                 ConfigOp::ReplacePreTlsRules(rules) => {
                     next.pre_tls = Arc::new(rules);
@@ -222,12 +229,26 @@ impl ConfigManager {
 
             next.version = step.version;
         }
-        Arc::make_mut(&mut next.routes)
-            .rebuild_and_validate()
-            .map_err(|e| ApplyError {
-                failed_version: next.version,
-                kind: ApplyErrorKind::Route(e),
-            })?;
+
+        // Finalize & validate derived flat indexes ONCE per batch!
+        if routes_dirty {
+            Arc::make_mut(&mut next.routes)
+                .rebuild_and_validate()
+                .map_err(|e| ApplyError {
+                    failed_version: next.version,
+                    kind: ApplyErrorKind::Route(e),
+                })?;
+        }
+
+        if certs_dirty {
+            Arc::make_mut(&mut next.certs)
+                .rebuild_and_validate()
+                .map_err(|e| ApplyError {
+                    failed_version: next.version,
+                    kind: ApplyErrorKind::Cert(e),
+                })?;
+        }
+
         let committed_version = next.version;
         self.active.store(Arc::new(next));
         Ok(committed_version)

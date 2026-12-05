@@ -8,7 +8,7 @@ pub struct PreTlsInput<'a> {
     pub client_ip: IpAddr,
     pub sni: &'a str,
     pub ja4: Option<&'a str>,
-    pub shop_uuid: Uuid,
+    pub shop_uuid: Option<Uuid>,
 }
 
 /// Evaluation result of the pre-TLS filter chain.
@@ -92,10 +92,10 @@ pub struct PreTlsRule {
 
 impl PreTlsRule {
     pub fn matches(&self, input: &PreTlsInput<'_>) -> bool {
-        if let Some(target_shop) = self.shop_scope {
-            if target_shop != input.shop_uuid {
-                return false;
-            }
+        if let Some(target_shop) = self.shop_scope
+            && input.shop_uuid != Some(target_shop)
+        {
+            return false;
         }
 
         !self.when.is_empty() && self.when.iter().all(|cond| cond.evaluate(input))

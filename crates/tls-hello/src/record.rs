@@ -8,6 +8,8 @@ use crate::handshake::{
 use crate::wire::RecordCursor;
 use crate::{ClientHelloInfo, InspectStatus};
 
+use crate::ja4;
+use std::sync::Arc;
 const TLS_RECORD_HEADER_LEN: usize = 5;
 const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
 const TLS_LEGACY_MAJOR_VERSION: u8 = 0x03;
@@ -19,7 +21,36 @@ pub const MAX_TLS_RECORD_PAYLOAD: usize = 16_384;
 /// Maximum consecutive `TLS` handshake records permitted for a single `ClientHello`.
 pub const MAX_HANDSHAKE_RECORDS: usize = 8;
 
+struct CollectedRecords<'a> {
+    records: [&'a [u8]; MAX_HANDSHAKE_RECORDS],
+    count: usize,
+    hs_total: usize,
+}
+
+impl<'a> CollectedRecords<'a> {
+    fn slices(&self) -> &[&'a [u8]] {
+        &self.records[..self.count]
+    }
+}
+
 pub(crate) fn inspect_records(buf: &[u8]) -> Result<InspectStatus<ClientHelloInfo>, HelloError> {
+    match collect_records(buf)? {
+        InspectStatus::Complete(col) => {
+            let info = handshake::parse_client_hello(col.slices(), col.hs_total)?;
+            Ok(InspectStatus::Complete(info))
+        }
+        InspectStatus::Incomplete { min_needed } => Ok(InspectStatus::Incomplete { min_needed }),
+    }
+}
+
+pub(crate) fn extract_ja4(buf: &[u8]) -> Result<Arc<str>, HelloError> {
+    match collect_records(buf)? {
+        InspectStatus::Complete(col) => ja4::compute_from_records(col.slices(), col.hs_total),
+        InspectStatus::Incomplete { .. } => Err(HelloError::MalformedHandshake),
+    }
+}
+
+fn collect_records(buf: &[u8]) -> Result<InspectStatus<CollectedRecords<'_>>, HelloError> {
     let mut records: [&[u8]; MAX_HANDSHAKE_RECORDS] = [&[]; MAX_HANDSHAKE_RECORDS];
     let mut record_count: usize = 0;
     let mut total_payload: usize = 0;
@@ -92,8 +123,11 @@ pub(crate) fn inspect_records(buf: &[u8]) -> Result<InspectStatus<ClientHelloInf
         if let Some(hs_total) = expected_hs_total
             && total_payload >= hs_total
         {
-            let info = handshake::parse_client_hello(&records[..record_count], hs_total)?;
-            return Ok(InspectStatus::Complete(info));
+            return Ok(InspectStatus::Complete(CollectedRecords {
+                records,
+                count: record_count,
+                hs_total,
+            }));
         }
 
         if record_count >= MAX_HANDSHAKE_RECORDS {

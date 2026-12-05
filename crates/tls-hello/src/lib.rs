@@ -15,6 +15,7 @@
 mod error;
 mod extensions;
 mod handshake;
+mod ja4;
 mod record;
 mod wire;
 pub use error::HelloError;
@@ -47,6 +48,11 @@ pub struct ClientHelloInfo {
 /// more bytes are required from the socket.
 pub fn inspect_client_hello(buf: &[u8]) -> Result<InspectStatus<ClientHelloInfo>, HelloError> {
     record::inspect_records(buf)
+}
+
+/// Computes the 36-character FoxIO `JA4` fingerprint from an already complete `ClientHello` buffer.
+pub fn compute_ja4(buf: &[u8]) -> Result<Arc<str>, HelloError> {
+    record::extract_ja4(buf)
 }
 
 /// Validates that `s` is a valid multi-label `DNS` `FQDN` without a trailing dot or IP literal.

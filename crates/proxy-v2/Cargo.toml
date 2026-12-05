@@ -10,3 +10,4 @@ authors = { workspace = true }
 workspace = true
 
 [dependencies]
+bytes = "1"

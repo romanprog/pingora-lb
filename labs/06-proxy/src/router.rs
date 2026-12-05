@@ -3,7 +3,6 @@ use std::fmt;
 use std::sync::Arc;
 use tls_hello;
 
-use arc_swap::ArcSwap;
 use imbl::HashMap;
 use uuid::Uuid;
 
@@ -177,37 +176,5 @@ impl RoutingTable {
                 self.by_domain.remove(domain);
             }
         }
-    }
-}
-
-pub struct DynamicRouter {
-    active: ArcSwap<RoutingTable>,
-}
-
-impl DynamicRouter {
-    pub fn new(initial: RoutingTable) -> Self {
-        Self {
-            active: ArcSwap::from_pointee(initial),
-        }
-    }
-
-    pub fn find_by_id(&self, shop_id: &Uuid) -> Option<Arc<ShopConfig>> {
-        self.active.load().find_by_id(shop_id)
-    }
-
-    pub fn find_by_host(&self, host: &str) -> Option<Arc<ShopConfig>> {
-        self.active.load().find_by_host(host)
-    }
-
-    pub fn apply_batch(&self, ops: impl IntoIterator<Item = RouteOp>) -> Result<(), RouteError> {
-        let mut table = self.active.load().as_ref().clone();
-        for op in ops {
-            match op {
-                RouteOp::Upsert(shop) => table.upsert(shop)?,
-                RouteOp::Remove(shop_id) => table.remove(shop_id),
-            }
-        }
-        self.active.store(Arc::new(table));
-        Ok(())
     }
 }

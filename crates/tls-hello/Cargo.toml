@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 rustls-pki-types = "1.16.0"
+sha2 = "0.11.2"  

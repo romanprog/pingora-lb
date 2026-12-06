@@ -435,6 +435,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "socket2",
+ "thiserror",
  "tls-hello",
  "tokio",
  "tokio-rustls",

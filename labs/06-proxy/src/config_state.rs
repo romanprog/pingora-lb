@@ -2,12 +2,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex, TryLockError};
 
 use arc_swap::{ArcSwap, Guard};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use thiserror::Error;
 
 use crate::cert_store::{CertError, CertOp, CertTable};
 use crate::pre_tls_filter::PreTlsRuleSet;
 use crate::router::{RouteError, RouteOp, RoutingTable};
 
-/// Immutable, mutually consistent world snapshot tied to a single control-plane revision.
 #[derive(Debug, Clone)]
 pub struct ConfigSnapshot {
     pub version: u64,
@@ -27,83 +29,69 @@ impl Default for ConfigSnapshot {
     }
 }
 
-/// Payload of a single revision step.
 #[derive(Debug)]
 pub enum ConfigOp {
     Route(RouteOp),
     Cert(CertOp),
     ReplacePreTlsRules(PreTlsRuleSet),
-    /// Matches `UPDATE_TYPE_VERSION_UPDATE_ONLY` / `ACTION_OPERATION_EMPTY`.
     VersionUpdateOnly,
 }
 
-/// Monotonically versioned delta operation.
 #[derive(Debug)]
 pub struct VersionedOp {
     pub version: u64,
     pub op: ConfigOp,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ApplyErrorKind {
-    /// Another update is currently being applied; incoming write was ignored without blocking.
+    #[error("another apply is already in progress")]
     UpdateInProgress,
-    /// `from_config_version` from MCP does not match our active snapshot version.
+
+    #[error("server built delta from {expected_from}, but proxy is at {actual_current}")]
     BaseVersionMismatch {
         expected_from: u64,
         actual_current: u64,
     },
-    NonMonotonicVersion {
-        current: u64,
-        incoming: u64,
-    },
-    Route(RouteError),
-    Cert(CertError),
+
+    #[error("version regression at rev {incoming} (current is {current})")]
+    NonMonotonicVersion { current: u64, incoming: u64 },
+
+    #[error("route error: {0}")]
+    Route(#[from] RouteError),
+
+    #[error("cert error: {0}")]
+    Cert(#[from] CertError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("config apply failed at rev {failed_version}: {kind}")]
 pub struct ApplyError {
     pub failed_version: u64,
+    #[source]
     pub kind: ApplyErrorKind,
 }
 
-impl fmt::Display for ApplyError {
+pub struct ConfigManager {
+    active: ArcSwap<ConfigSnapshot>,
+    applying: Mutex<()>,
+}
+
+impl fmt::Debug for ConfigManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.kind {
-            ApplyErrorKind::UpdateInProgress => write!(
-                f,
-                "ignoring concurrent config write (target rev {}): another apply is already in progress",
-                self.failed_version
-            ),
-            ApplyErrorKind::BaseVersionMismatch {
-                expected_from,
-                actual_current,
-            } => write!(
-                f,
-                "delta base version mismatch (target rev {}): server built delta from {expected_from}, but proxy is at {actual_current}",
-                self.failed_version
-            ),
-            ApplyErrorKind::NonMonotonicVersion { current, incoming } => write!(
-                f,
-                "version regression at rev {incoming} (current is {current})"
-            ),
-            ApplyErrorKind::Route(e) => {
-                write!(f, "route error at rev {}: {e}", self.failed_version)
-            }
-            ApplyErrorKind::Cert(e) => {
-                write!(f, "cert error at rev {}: {e}", self.failed_version)
-            }
-        }
+        f.debug_struct("ConfigManager")
+            .field("version", &self.active.load().version)
+            .finish()
     }
 }
 
-impl std::error::Error for ApplyError {}
-
-/// Single atomic state holder for the entire proxy process.
-pub struct ConfigManager {
-    active: ArcSwap<ConfigSnapshot>,
-    /// Non-blocking guard (`try_lock` only!): rejects concurrent writes immediately while an update is in flight.
-    applying: Mutex<()>,
+impl ResolvesServerCert for ConfigManager {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let sni = client_hello.server_name()?;
+        let snap = self.active.load();
+        let cert = snap.certs.find_by_host(sni)?;
+        Some(Arc::clone(&cert.certified_key))
+    }
 }
 
 impl ConfigManager {
@@ -114,13 +102,11 @@ impl ConfigManager {
         }
     }
 
-    /// Lock-free load of the current consistent snapshot (`O(1)`, zero heap allocations).
     #[inline]
     pub fn load(&self) -> Guard<Arc<ConfigSnapshot>> {
         self.active.load()
     }
 
-    /// Returns `true` if a background update is currently running (handy later to pause `Ping`!).
     #[inline]
     pub fn is_applying(&self) -> bool {
         self.applying.try_lock().is_err()
@@ -144,8 +130,6 @@ impl ConfigManager {
         }
     }
 
-    /// Atomically replaces the entire world (`UPDATE_TYPE_SNAPSHOT`).
-    /// Immediately ignores and logs if another apply is already in progress.
     pub fn replace_snapshot(&self, snapshot: ConfigSnapshot) -> Result<u64, ApplyError> {
         let _slot = self.try_acquire_apply_slot(snapshot.version)?;
         let ver = snapshot.version;
@@ -153,10 +137,6 @@ impl ConfigManager {
         Ok(ver)
     }
 
-    /// Transactional all-or-nothing delta apply (`UPDATE_TYPE_DELTA`).
-    /// - If another apply is running -> immediately returns `Err(UpdateInProgress)` and logs a warning.
-    /// - If `expected_from` is `Some(v)` and `v != active.version` -> rejects stale/out-of-order delta.
-    /// - If any step fails validation -> active snapshot stays untouched at its prior version.
     pub fn apply_delta_batch(
         &self,
         expected_from: Option<u64>,
@@ -180,9 +160,6 @@ impl ConfigManager {
             return Err(err);
         }
 
-        let mut routes_dirty = false;
-        let mut certs_dirty = false;
-
         for step in ops {
             if step.version <= next.version {
                 return Err(ApplyError {
@@ -197,29 +174,25 @@ impl ConfigManager {
             match step.op {
                 ConfigOp::Route(RouteOp::Upsert(shop)) => {
                     Arc::make_mut(&mut next.routes)
-                        .stage_upsert(shop)
+                        .upsert(shop)
                         .map_err(|e| ApplyError {
                             failed_version: step.version,
                             kind: ApplyErrorKind::Route(e),
                         })?;
-                    routes_dirty = true;
                 }
                 ConfigOp::Route(RouteOp::Remove(shop_id)) => {
-                    Arc::make_mut(&mut next.routes).stage_remove(shop_id);
-                    routes_dirty = true;
+                    Arc::make_mut(&mut next.routes).remove(shop_id);
                 }
                 ConfigOp::Cert(CertOp::Upsert(entry)) => {
                     Arc::make_mut(&mut next.certs)
-                        .stage_upsert(entry)
+                        .upsert(entry)
                         .map_err(|e| ApplyError {
                             failed_version: step.version,
                             kind: ApplyErrorKind::Cert(e),
                         })?;
-                    certs_dirty = true;
                 }
                 ConfigOp::Cert(CertOp::Remove(cert_id)) => {
-                    Arc::make_mut(&mut next.certs).stage_remove(cert_id);
-                    certs_dirty = true;
+                    Arc::make_mut(&mut next.certs).remove(cert_id);
                 }
                 ConfigOp::ReplacePreTlsRules(rules) => {
                     next.pre_tls = Arc::new(rules);
@@ -228,25 +201,6 @@ impl ConfigManager {
             }
 
             next.version = step.version;
-        }
-
-        // Finalize & validate derived flat indexes ONCE per batch!
-        if routes_dirty {
-            Arc::make_mut(&mut next.routes)
-                .rebuild_and_validate()
-                .map_err(|e| ApplyError {
-                    failed_version: next.version,
-                    kind: ApplyErrorKind::Route(e),
-                })?;
-        }
-
-        if certs_dirty {
-            Arc::make_mut(&mut next.certs)
-                .rebuild_and_validate()
-                .map_err(|e| ApplyError {
-                    failed_version: next.version,
-                    kind: ApplyErrorKind::Cert(e),
-                })?;
         }
 
         let committed_version = next.version;

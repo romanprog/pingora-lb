@@ -22,8 +22,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::ServerConfig;
 use rustls::crypto::ring::{Ticketer, default_provider};
-use rustls::server::{ClientHello, ResolvesServerCert, ServerSessionMemoryCache};
-use rustls::sign::CertifiedKey;
+use rustls::server::ServerSessionMemoryCache;
 use socket2::{Domain as SockDomain, Protocol, Socket, Type};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -48,47 +47,22 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const ALPN_H2: &[u8] = b"h2";
 const ALPN_HTTP11: &[u8] = b"http/1.1";
 
-/// Global lock-free state shared across all worker threads.
 struct GlobalState {
     started_at: Instant,
     total_connections: AtomicU64,
     total_requests: AtomicU64,
-    config: ConfigManager,
+    config: Arc<ConfigManager>,
 }
 
-/// Per-connection immutable passport shared with all HTTP requests on that connection.
 struct ConnContext {
     trace_id: Arc<str>,
     client_addr: SocketAddr,
     raw_sni: Arc<str>,
     ja4: Option<Arc<str>>,
     sni_shop: Option<Arc<ShopConfig>>,
-    cert: Arc<CertEntry>,
     tls_version: &'static str,
 }
 
-/// Standard `rustls` certificate resolver backed by our lock-free `ConfigManager`.
-/// When `None` is returned, `rustls` automatically sends a fatal `unrecognized_name (112)` alert!
-struct DynamicCertResolver {
-    state: Arc<GlobalState>,
-}
-
-impl std::fmt::Debug for DynamicCertResolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DynamicCertResolver").finish()
-    }
-}
-
-impl ResolvesServerCert for DynamicCertResolver {
-    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let sni = client_hello.server_name()?;
-        let snap = self.state.config.load();
-        let cert = snap.certs.find_by_host(sni)?;
-        Some(Arc::clone(&cert.certified_key))
-    }
-}
-
-/// Local executor adapter allowing `hyper` HTTP/2 to spawn stream tasks inside `LocalSet`.
 #[derive(Clone, Copy)]
 struct LocalExec;
 
@@ -108,7 +82,7 @@ async fn handle_request(
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     state.total_requests.fetch_add(1, Ordering::Relaxed);
 
-    // 1. Extract HTTP Host (works for both HTTP/1.x `Host` header and HTTP/2 `:authority` pseudo-header!)
+    // 1. Extract HTTP Host / :authority
     let Some(host) = extract_host(&req) else {
         return Ok(text_response(
             StatusCode::BAD_REQUEST,
@@ -116,18 +90,7 @@ async fn handle_request(
         ));
     };
 
-    // 2. Security Check #1: Does the presented TLS certificate actually cover this HTTP Host?
-    if !conn.cert.covers_host(host) {
-        return Ok(text_response(
-            StatusCode::MISDIRECTED_REQUEST,
-            format!(
-                "421 Misdirected Request: TLS certificate {} does not cover Host '{host}'\n",
-                conn.cert.uuid
-            ),
-        ));
-    }
-
-    // 3. Resolve target shop by Host from the consistent snapshot
+    // 2. Resolve target shop by Host (returns 404 if cert exists, e.g. e2e test, but shop doesn't)
     let snap = state.config.load();
     let Some(host_shop) = snap.routes.find_by_host(host) else {
         return Ok(text_response(
@@ -136,7 +99,8 @@ async fn handle_request(
         ));
     };
 
-    // 4. Security Check #2: Tenant isolation (vital for shared wildcard certs like `*.horoshop.ua`!)
+    // 3. Tenant isolation: allows `example.com` <-> `www.example.com` on the same shop,
+    //    blocks hopping across different shops sharing a wildcard certificate!
     if conn.sni_shop.as_ref().map(|s| s.uuid) != Some(host_shop.uuid) {
         return Ok(text_response(
             StatusCode::MISDIRECTED_REQUEST,
@@ -147,7 +111,7 @@ async fn handle_request(
         ));
     }
 
-    // 5. Shop routing
+    // 4. Shop routing
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/hello") | (&Method::GET, "/") => {
             let body = format!(
@@ -155,7 +119,6 @@ async fn handle_request(
                  Config Version: {}\n\
                  Trace-ID (from hlb): {}\n\
                  Shop UUID: {}\n\
-                 Cert UUID: {}\n\
                  Client IP (PROXY v2): {}\n\
                  SNI: {}\n\
                  Host: {}\n\
@@ -165,7 +128,6 @@ async fn handle_request(
                 snap.version,
                 conn.trace_id,
                 host_shop.uuid,
-                conn.cert.uuid,
                 conn.client_addr,
                 conn.raw_sni,
                 host,
@@ -191,9 +153,7 @@ async fn handle_connection(
     let conn_num = state.total_connections.fetch_add(1, Ordering::Relaxed) + 1;
     let mut buf = BytesMut::with_capacity(2048);
 
-    // =========================================================================
     // STAGE 1: Read & strip mandatory PROXY protocol v2 header from `hlb`
-    // =========================================================================
     let proxy_hdr = match timeout(
         PROXY_HEADER_TIMEOUT,
         read_proxy_v2_header(&mut tcp_stream, &mut buf),
@@ -212,7 +172,7 @@ async fn handle_connection(
     };
 
     let (client_addr, tlvs) = match proxy_hdr {
-        ProxyHeader::Local => return, // L4 TCP healthcheck from `hlb`
+        ProxyHeader::Local => return,
         ProxyHeader::Proxied {
             client_addr, tlvs, ..
         } => (client_addr, tlvs),
@@ -227,10 +187,8 @@ async fn handle_connection(
         return;
     };
 
-    // =========================================================================
     // STAGE 2: Early Filter (runs BEFORE any TLS parsing or crypto!)
-    // =========================================================================
-    let (sni_shop, cert_opt) = {
+    let sni_shop = {
         let snap = state.config.load();
         let sni_shop = snap.routes.find_by_host(&raw_sni);
 
@@ -254,17 +212,14 @@ async fn handle_connection(
             }
             PreTlsVerdict::Reject { rule_id } => {
                 eprintln!("[trace={trace_id} client={client_addr}] dropped by rule '{rule_id}'");
-                return; // Immediate silent TCP close — zero TLS bytes sent!
+                return;
             }
         }
 
-        let cert_opt = snap.certs.find_by_host(&raw_sni);
-        (sni_shop, cert_opt)
+        sni_shop
     };
 
-    // =========================================================================
-    // STAGE 3: Standard TLS Handshake (emits `unrecognized_name` alert if no cert!)
-    // =========================================================================
+    // STAGE 3: Standard TLS Handshake (ConfigManager resolves cert ONCE; sends `unrecognized_name` if missing)
     let rewound = PrefixedStream::new(buf.freeze(), tcp_stream);
 
     let tls_stream = match timeout(TLS_HANDSHAKE_TIMEOUT, tls_acceptor.accept(rewound)).await {
@@ -281,11 +236,6 @@ async fn handle_connection(
         }
     };
 
-    // Defensive check in case cert appeared/disappeared mid-handshake
-    let Some(cert) = cert_opt.or_else(|| state.config.load().certs.find_by_host(&raw_sni)) else {
-        return;
-    };
-
     let (_, tls_conn) = tls_stream.get_ref();
     let is_h2 = tls_conn.alpn_protocol() == Some(ALPN_H2);
     let tls_version = match tls_conn.protocol_version() {
@@ -300,13 +250,10 @@ async fn handle_connection(
         raw_sni,
         ja4: tlvs.ja4,
         sni_shop,
-        cert,
         tls_version,
     });
 
-    // =========================================================================
     // STAGE 4: Serve HTTP/2 or HTTP/1.x depending on negotiated ALPN
-    // =========================================================================
     let io = TokioIo::new(tls_stream);
     let service = service_fn(move |req| {
         let conn_ctx = Arc::clone(&conn_ctx);
@@ -327,7 +274,6 @@ async fn handle_connection(
     }
 }
 
-/// Plain HTTP internal listener for `/config_version` & `/healthz` (no PROXY v2, no TLS).
 async fn run_admin_server(admin_addr: SocketAddr, state: Arc<GlobalState>) -> io::Result<()> {
     let listener = TcpListener::bind(admin_addr).await?;
     println!("Admin HTTP server listening on http://{admin_addr}");
@@ -426,15 +372,13 @@ fn run_worker(
 
     let local = LocalSet::new();
 
-    // Build ONE `ServerConfig` + `TlsAcceptor` for this entire worker thread!
-    // Per-worker isolated session cache -> ZERO mutex contention across CPU cores.
     let mut server_cfg = ServerConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()
         .expect("ring supports TLS 1.2 & 1.3")
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(DynamicCertResolver {
-            state: Arc::clone(&state),
-        }));
+        .with_cert_resolver(
+            Arc::clone(&state.config) as Arc<dyn rustls::server::ResolvesServerCert>
+        );
 
     server_cfg.session_storage = ServerSessionMemoryCache::new(2048);
     server_cfg.ticketer = shared_ticketer;
@@ -530,7 +474,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(4);
 
-    let config = ConfigManager::new(ConfigSnapshot::default());
+    let config = Arc::new(ConfigManager::new(ConfigSnapshot::default()));
     seed_sandbox_data(&config)?;
 
     let state = Arc::new(GlobalState {
@@ -540,7 +484,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config,
     });
 
-    // Spawn lightweight background thread for admin HTTP port (:9090) & future gRPC control-plane client
     {
         let admin_state = Arc::clone(&state);
         std::thread::Builder::new()

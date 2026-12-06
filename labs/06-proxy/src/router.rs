@@ -1,9 +1,9 @@
 use std::borrow::Borrow;
-use std::collections::HashMap as StdHashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use imbl::HashMap as ImHashMap;
+use imbl::HashMap;
+use thiserror::Error;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -27,7 +27,6 @@ impl Domain {
     }
 }
 
-// Lets `HashMap<Domain, Arc<ShopConfig>>` do zero-allocation `.get(host_str)`!
 impl Borrow<str> for Domain {
     fn borrow(&self) -> &str {
         &self.0
@@ -40,44 +39,21 @@ impl fmt::Display for Domain {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RouteError {
-    InvalidDomain {
-        shop_uuid: Uuid,
-        domain: Arc<str>,
-    },
-    EmptyDomainList {
-        shop_uuid: Uuid,
-    },
+    #[error("Shop {shop_uuid} has invalid domain: {domain}")]
+    InvalidDomain { shop_uuid: Uuid, domain: String },
+
+    #[error("Shop {shop_uuid} has empty domain list")]
+    EmptyDomainList { shop_uuid: Uuid },
+
+    #[error("Shop {shop_uuid} domain {domain} conflicts with existing shop {existing_shop}")]
     DomainsConflict {
         existing_shop: Uuid,
         shop_uuid: Uuid,
         domain: Domain,
     },
 }
-
-impl fmt::Display for RouteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidDomain { shop_uuid, domain } => {
-                write!(f, "Shop {shop_uuid} has invalid domain: {domain}")
-            }
-            Self::EmptyDomainList { shop_uuid } => {
-                write!(f, "Shop {shop_uuid} has empty domain list")
-            }
-            Self::DomainsConflict {
-                existing_shop,
-                shop_uuid,
-                domain,
-            } => write!(
-                f,
-                "Shop {shop_uuid} has domain {domain} which conflicts with existing shop {existing_shop}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RouteError {}
 
 #[derive(Debug)]
 pub struct ShopConfig {
@@ -86,7 +62,6 @@ pub struct ShopConfig {
 }
 
 impl ShopConfig {
-    /// Parses raw domain strings into validated, deduplicated, lowercase `Domain` instances.
     pub fn try_new<'a>(
         uuid: Uuid,
         raw_domains: impl IntoIterator<Item = &'a str>,
@@ -95,7 +70,7 @@ impl ShopConfig {
         for raw in raw_domains {
             let domain = Domain::parse(raw).ok_or_else(|| RouteError::InvalidDomain {
                 shop_uuid: uuid,
-                domain: Arc::from(raw),
+                domain: raw.to_owned(),
             })?;
             if !domains.contains(&domain) {
                 domains.push(domain);
@@ -118,10 +93,8 @@ pub enum RouteOp {
 
 #[derive(Debug, Default, Clone)]
 pub struct RoutingTable {
-    /// Source of truth: persistent map (`Clone` is O(1)).
-    by_id: ImHashMap<Uuid, Arc<ShopConfig>>,
-    /// Derived read-only lookup index wrapped in `Arc` (`Clone` is O(1), lookup is flat O(1)).
-    by_domain: Arc<StdHashMap<Domain, Arc<ShopConfig>>>,
+    by_domain: HashMap<Domain, Arc<ShopConfig>>,
+    by_id: HashMap<Uuid, Arc<ShopConfig>>,
 }
 
 impl RoutingTable {
@@ -138,41 +111,45 @@ impl RoutingTable {
         self.by_domain.get(lower.as_str()).cloned()
     }
 
-    /// Stage A (inside batch): mutate ONLY `by_id` in ANY order! Zero order dependencies!
-    pub fn stage_upsert(&mut self, shop: ShopConfig) -> Result<(), RouteError> {
+    pub fn upsert(&mut self, shop: ShopConfig) -> Result<(), RouteError> {
         if shop.domains.is_empty() {
             return Err(RouteError::EmptyDomainList {
                 shop_uuid: shop.uuid,
             });
         }
-        self.by_id.insert(shop.uuid, Arc::new(shop));
-        Ok(())
-    }
 
-    pub fn stage_remove(&mut self, shop_id: Uuid) {
-        self.by_id.remove(&shop_id);
-    }
-
-    /// Stage B (called ONCE at the end of `apply_delta_batch` if any route changed):
-    /// Rebuilds flat index AND validates global domain uniqueness in one pass!
-    pub fn rebuild_and_validate(&mut self) -> Result<(), RouteError> {
-        let mut index = StdHashMap::with_capacity(self.by_id.len() * 2);
-
-        for shop in self.by_id.values() {
-            for domain in &shop.domains {
-                if let Some(existing) = index.insert(domain.clone(), Arc::clone(shop))
-                    && existing.uuid != shop.uuid
-                {
-                    return Err(RouteError::DomainsConflict {
-                        existing_shop: existing.uuid,
-                        shop_uuid: shop.uuid,
-                        domain: domain.clone(),
-                    });
-                }
+        for domain in &shop.domains {
+            if let Some(found) = self.by_domain.get(domain)
+                && found.uuid != shop.uuid
+            {
+                return Err(RouteError::DomainsConflict {
+                    existing_shop: found.uuid,
+                    shop_uuid: shop.uuid,
+                    domain: domain.clone(),
+                });
             }
         }
 
-        self.by_domain = Arc::new(index);
+        self.remove(shop.uuid);
+        let shop = Arc::new(shop);
+        for domain in &shop.domains {
+            self.by_domain.insert(domain.clone(), Arc::clone(&shop));
+        }
+        self.by_id.insert(shop.uuid, shop);
         Ok(())
+    }
+
+    pub fn remove(&mut self, shop_id: Uuid) {
+        if let Some(old_shop) = self.by_id.remove(&shop_id) {
+            for domain in &old_shop.domains {
+                if self
+                    .by_domain
+                    .get(domain)
+                    .is_some_and(|cur| cur.uuid == shop_id)
+                {
+                    self.by_domain.remove(domain);
+                }
+            }
+        }
     }
 }

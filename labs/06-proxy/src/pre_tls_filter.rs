@@ -6,6 +6,7 @@ use uuid::Uuid;
 /// Zero-allocation connection metadata available before TLS handshake completion.
 pub struct PreTlsInput<'a> {
     pub client_ip: IpAddr,
+    /// Guaranteed ASCII lowercase SNI.
     pub sni: &'a str,
     pub ja4: Option<&'a str>,
     pub shop_uuid: Option<Uuid>,
@@ -14,22 +15,20 @@ pub struct PreTlsInput<'a> {
 /// Evaluation result of the pre-TLS filter chain.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PreTlsVerdict {
-    /// Proceed to certificate selection and cryptographic handshake.
     Allow {
         matched_shadow_rule: Option<Arc<str>>,
     },
-    /// Drop the connection immediately before signing the handshake.
-    Reject { rule_id: Arc<str> },
+    Reject {
+        rule_id: Arc<str>,
+    },
 }
 
-/// Execution mode: enforce immediate drop or only record a shadow match for telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleMode {
     Enforce,
     Shadow,
 }
 
-/// String matching operators (similar to HAProxy `-m str / beg / sub`).
 #[derive(Debug, Clone)]
 pub enum StrMatcher {
     Exact(Arc<str>),
@@ -38,6 +37,23 @@ pub enum StrMatcher {
 }
 
 impl StrMatcher {
+    /// Normalizes pattern to ASCII lowercase (mandatory for case-insensitive fields like SNI).
+    pub fn into_lowercase(self) -> Self {
+        fn norm(s: Arc<str>) -> Arc<str> {
+            if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                Arc::from(s.to_ascii_lowercase())
+            } else {
+                s
+            }
+        }
+
+        match self {
+            Self::Exact(s) => Self::Exact(norm(s)),
+            Self::Prefix(s) => Self::Prefix(norm(s)),
+            Self::Contains(s) => Self::Contains(norm(s)),
+        }
+    }
+
     #[inline]
     pub fn matches(&self, haystack: &str) -> bool {
         match self {
@@ -48,7 +64,6 @@ impl StrMatcher {
     }
 }
 
-/// Target field inspected during the pre-TLS stage.
 #[derive(Debug, Clone)]
 pub enum ConditionKind {
     ClientIp(IpAddr),
@@ -56,7 +71,6 @@ pub enum ConditionKind {
     Ja4(StrMatcher),
 }
 
-/// Single predicate with optional boolean negation (`!`).
 #[derive(Debug, Clone)]
 pub struct Condition {
     pub negate: bool,
@@ -64,6 +78,14 @@ pub struct Condition {
 }
 
 impl Condition {
+    pub fn new(negate: bool, kind: ConditionKind) -> Self {
+        let kind = match kind {
+            ConditionKind::Sni(m) => ConditionKind::Sni(m.into_lowercase()),
+            other => other,
+        };
+        Self { negate, kind }
+    }
+
     #[inline]
     pub fn evaluate(&self, input: &PreTlsInput<'_>) -> bool {
         let raw_match = match &self.kind {
@@ -79,14 +101,11 @@ impl Condition {
     }
 }
 
-/// A pre-TLS filter rule: triggers when ALL predicates in `when` evaluate to `true`.
 #[derive(Debug, Clone)]
 pub struct PreTlsRule {
     pub id: Arc<str>,
-    /// `None` applies globally; `Some(uuid)` restricts the rule to a single tenant.
     pub shop_scope: Option<Uuid>,
     pub mode: RuleMode,
-    /// Logical AND list; empty `when` never matches to prevent accidental global blackouts.
     pub when: Vec<Condition>,
 }
 
@@ -102,7 +121,6 @@ impl PreTlsRule {
     }
 }
 
-/// Immutable snapshot of active pre-TLS rules.
 #[derive(Debug, Default, Clone)]
 pub struct PreTlsRuleSet {
     rules: Vec<PreTlsRule>,

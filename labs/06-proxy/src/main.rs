@@ -57,7 +57,7 @@ struct GlobalState {
 struct ConnContext {
     trace_id: Arc<str>,
     client_addr: SocketAddr,
-    raw_sni: Arc<str>,
+    sni: Arc<str>,
     ja4: Option<Arc<str>>,
     sni_shop: Option<Arc<ShopConfig>>,
     tls_version: &'static str,
@@ -82,11 +82,11 @@ async fn handle_request(
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     state.total_requests.fetch_add(1, Ordering::Relaxed);
 
-    // 1. Extract HTTP Host / :authority
+    // 1. Extract & validate HTTP Host / :authority (rejects duplicates, empty hosts, and mismatches)
     let Some(host) = extract_host(&req) else {
         return Ok(text_response(
             StatusCode::BAD_REQUEST,
-            "400 Bad Request: missing or invalid Host / :authority\n".to_owned(),
+            "400 Bad Request: missing, duplicate, or invalid Host / :authority\n".to_owned(),
         ));
     };
 
@@ -106,7 +106,7 @@ async fn handle_request(
             StatusCode::MISDIRECTED_REQUEST,
             format!(
                 "421 Misdirected Request: SNI ({}) and Host ({host}) belong to different tenants\n",
-                conn.raw_sni
+                conn.sni
             ),
         ));
     }
@@ -129,7 +129,7 @@ async fn handle_request(
                 conn.trace_id,
                 host_shop.uuid,
                 conn.client_addr,
-                conn.raw_sni,
+                conn.sni,
                 host,
                 conn.ja4.as_deref().unwrap_or("-"),
                 conn.tls_version,
@@ -182,19 +182,26 @@ async fn handle_connection(
         .unique_id
         .unwrap_or_else(|| Arc::from(uuid::Uuid::new_v4().to_string()));
 
-    let Some(raw_sni) = tlvs.authority else {
+    let Some(tlv_sni) = tlvs.authority else {
         eprintln!("[trace={trace_id} client={client_addr}] missing authority TLV from hlb");
         return;
+    };
+
+    // Normalize SNI to ASCII lowercase once (zero allocation when already lowercase)
+    let sni: Arc<str> = if tlv_sni.bytes().any(|b| b.is_ascii_uppercase()) {
+        Arc::from(tlv_sni.to_ascii_lowercase())
+    } else {
+        tlv_sni
     };
 
     // STAGE 2: Early Filter (runs BEFORE any TLS parsing or crypto!)
     let sni_shop = {
         let snap = state.config.load();
-        let sni_shop = snap.routes.find_by_host(&raw_sni);
+        let sni_shop = snap.routes.find_by_host(&sni);
 
         let filter_input = PreTlsInput {
             client_ip: client_addr.ip(),
-            sni: &raw_sni,
+            sni: &sni,
             ja4: tlvs.ja4.as_deref(),
             shop_uuid: sni_shop.as_ref().map(|s| s.uuid),
         };
@@ -205,7 +212,7 @@ async fn handle_connection(
             } => {
                 if let Some(rule_id) = matched_shadow_rule {
                     eprintln!(
-                        "[SHADOW early-filter] matched rule={rule_id} ip={} sni={raw_sni}",
+                        "[SHADOW early-filter] matched rule={rule_id} ip={} sni={sni}",
                         client_addr.ip()
                     );
                 }
@@ -219,24 +226,35 @@ async fn handle_connection(
         sni_shop
     };
 
-    // STAGE 3: Standard TLS Handshake (ConfigManager resolves cert ONCE; sends `unrecognized_name` if missing)
+    // STAGE 3: Standard TLS Handshake
     let rewound = PrefixedStream::new(buf.freeze(), tcp_stream);
 
     let tls_stream = match timeout(TLS_HANDSHAKE_TIMEOUT, tls_acceptor.accept(rewound)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(err)) => {
-            eprintln!("[trace={trace_id} client={client_addr} sni={raw_sni}] TLS error: {err}");
+            eprintln!("[trace={trace_id} client={client_addr} sni={sni}] TLS error: {err}");
             return;
         }
         Err(_) => {
-            eprintln!(
-                "[trace={trace_id} client={client_addr} sni={raw_sni}] TLS handshake timeout"
-            );
+            eprintln!("[trace={trace_id} client={client_addr} sni={sni}] TLS handshake timeout");
             return;
         }
     };
 
     let (_, tls_conn) = tls_stream.get_ref();
+
+    // Guard against parser differentials between `hlb` TLV SNI and `rustls` ClientHello SNI
+    if !tls_conn
+        .server_name()
+        .is_some_and(|rustls_sni| rustls_sni.eq_ignore_ascii_case(&sni))
+    {
+        eprintln!(
+            "[WARN trace={trace_id} client={client_addr}] SNI mismatch: hlb='{sni}' vs rustls='{:?}'",
+            tls_conn.server_name()
+        );
+        return;
+    }
+
     let is_h2 = tls_conn.alpn_protocol() == Some(ALPN_H2);
     let tls_version = match tls_conn.protocol_version() {
         Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
@@ -247,7 +265,7 @@ async fn handle_connection(
     let conn_ctx = Arc::new(ConnContext {
         trace_id: Arc::clone(&trace_id),
         client_addr,
-        raw_sni,
+        sni,
         ja4: tlvs.ja4,
         sni_shop,
         tls_version,
@@ -376,9 +394,7 @@ fn run_worker(
         .with_safe_default_protocol_versions()
         .expect("ring supports TLS 1.2 & 1.3")
         .with_no_client_auth()
-        .with_cert_resolver(
-            Arc::clone(&state.config) as Arc<dyn rustls::server::ResolvesServerCert>
-        );
+        .with_cert_resolver(state.config.clone());
 
     server_cfg.session_storage = ServerSessionMemoryCache::new(2048);
     server_cfg.ticketer = shared_ticketer;
@@ -410,12 +426,52 @@ fn run_worker(
     })
 }
 
-fn extract_host<B>(req: &Request<B>) -> Option<&str> {
-    if let Some(host) = req.uri().host() {
-        return Some(host);
+fn strip_port(authority: &str) -> Option<&str> {
+    if authority.starts_with('[') {
+        // IPv6 literals are not valid shop FQDNs
+        return None;
     }
-    let raw = req.headers().get(HOST)?.to_str().ok()?;
-    Some(raw.split_once(':').map_or(raw, |(h, _)| h))
+
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            h
+        }
+        None => authority,
+    };
+
+    if host.is_empty() { None } else { Some(host) }
+}
+
+fn extract_host<B>(req: &Request<B>) -> Option<&str> {
+    // 1. Walk `Host` headers manually to reject duplicates (`> 1` -> 400 Bad Request)
+    let mut host_iter = req.headers().get_all(HOST).iter();
+    let header_host = match host_iter.next() {
+        Some(raw) => {
+            if host_iter.next().is_some() {
+                return None;
+            }
+            Some(strip_port(raw.to_str().ok()?)?)
+        }
+        None => None,
+    };
+
+    // 2. Extract `:authority` / URI host ( reject IPv6 literals or empty hosts)
+    let uri_host = match req.uri().host() {
+        Some(h) if h.is_empty() || h.starts_with('[') => return None,
+        Some(h) => Some(h),
+        None => None,
+    };
+
+    // 3. If BOTH `:authority` and `Host` are present, they MUST match case-insensitively!
+    match (uri_host, header_host) {
+        (Some(u), Some(h)) => u.eq_ignore_ascii_case(h).then_some(u),
+        (Some(u), None) => Some(u),
+        (None, Some(h)) => Some(h),
+        (None, None) => None,
+    }
 }
 
 fn text_response(status: StatusCode, text: String) -> Response<Full<Bytes>> {

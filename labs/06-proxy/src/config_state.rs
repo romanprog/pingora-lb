@@ -9,6 +9,7 @@ use thiserror::Error;
 use crate::cert_store::{CertError, CertOp, CertTable};
 use crate::pre_tls_filter::PreTlsRuleSet;
 use crate::router::{RouteError, RouteOp, RoutingTable};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone)]
 pub struct ConfigSnapshot {
@@ -45,9 +46,6 @@ pub struct VersionedOp {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ApplyErrorKind {
-    #[error("another apply is already in progress")]
-    UpdateInProgress,
-
     #[error("server built delta from {expected_from}, but proxy is at {actual_current}")]
     BaseVersionMismatch {
         expected_from: u64,
@@ -72,9 +70,18 @@ pub struct ApplyError {
     pub kind: ApplyErrorKind,
 }
 
+/// Rust equivalent of Go's `defer applying.Store(false)` on any early return or panic.
+struct ApplyGuard<'a>(&'a AtomicBool);
+
+impl Drop for ApplyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct ConfigManager {
     active: ArcSwap<ConfigSnapshot>,
-    applying: Mutex<()>,
+    applying: AtomicBool,
 }
 
 impl fmt::Debug for ConfigManager {
@@ -98,7 +105,7 @@ impl ConfigManager {
     pub fn new(initial: ConfigSnapshot) -> Self {
         Self {
             active: ArcSwap::from_pointee(initial),
-            applying: Mutex::new(()),
+            applying: AtomicBool::new(false),
         }
     }
 
@@ -109,29 +116,28 @@ impl ConfigManager {
 
     #[inline]
     pub fn is_applying(&self) -> bool {
-        self.applying.try_lock().is_err()
+        self.applying.load(Ordering::Acquire)
     }
 
-    fn try_acquire_apply_slot(
-        &self,
-        target_version: u64,
-    ) -> Result<std::sync::MutexGuard<'_, ()>, ApplyError> {
-        match self.applying.try_lock() {
-            Ok(guard) => Ok(guard),
-            Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => {
-                let err = ApplyError {
-                    failed_version: target_version,
-                    kind: ApplyErrorKind::UpdateInProgress,
-                };
-                eprintln!("[WARN config] {err}");
-                Err(err)
-            }
+    fn try_begin_apply(&self) -> Option<ApplyGuard<'_>> {
+        if self
+            .applying
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            let cur = self.active.load().version;
+            eprintln!(
+                "[WARN config] ignoring concurrent update: apply already in progress (active rev {cur})"
+            );
+            return None;
         }
+        Some(ApplyGuard(&self.applying))
     }
 
     pub fn replace_snapshot(&self, snapshot: ConfigSnapshot) -> Result<u64, ApplyError> {
-        let _slot = self.try_acquire_apply_slot(snapshot.version)?;
+        let Some(_guard) = self.try_begin_apply() else {
+            return Ok(self.active.load().version);
+        };
         let ver = snapshot.version;
         self.active.store(Arc::new(snapshot));
         Ok(ver)
@@ -142,8 +148,9 @@ impl ConfigManager {
         expected_from: Option<u64>,
         ops: impl IntoIterator<Item = VersionedOp>,
     ) -> Result<u64, ApplyError> {
-        let _slot = self.try_acquire_apply_slot(expected_from.unwrap_or(0))?;
-
+        let Some(_guard) = self.try_begin_apply() else {
+            return Ok(self.active.load().version);
+        };
         let mut next: ConfigSnapshot = (**self.active.load()).clone();
 
         if let Some(from_ver) = expected_from

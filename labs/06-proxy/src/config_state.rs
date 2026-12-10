@@ -1,5 +1,6 @@
 use std::fmt;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::{ArcSwap, Guard};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -9,7 +10,6 @@ use thiserror::Error;
 use crate::cert_store::{CertError, CertOp, CertTable};
 use crate::pre_tls_filter::PreTlsRuleSet;
 use crate::router::{RouteError, RouteOp, RoutingTable};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone)]
 pub struct ConfigSnapshot {
@@ -70,18 +70,18 @@ pub struct ApplyError {
     pub kind: ApplyErrorKind,
 }
 
-/// Rust equivalent of Go's `defer applying.Store(false)` on any early return or panic.
+pub struct ConfigManager {
+    active: ArcSwap<ConfigSnapshot>,
+    applying: AtomicBool,
+}
+
+/// Resets `applying` flag back to `false` on any scope exit (early `Err` return or panic).
 struct ApplyGuard<'a>(&'a AtomicBool);
 
 impl Drop for ApplyGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
-}
-
-pub struct ConfigManager {
-    active: ArcSwap<ConfigSnapshot>,
-    applying: AtomicBool,
 }
 
 impl fmt::Debug for ConfigManager {
@@ -138,11 +138,19 @@ impl ConfigManager {
         let Some(_guard) = self.try_begin_apply() else {
             return Ok(self.active.load().version);
         };
+
         let ver = snapshot.version;
         self.active.store(Arc::new(snapshot));
         Ok(ver)
     }
-
+    // TODO(protocol-v2): Handle MCP restart during a long-running initial snapshot apply.
+    // If `hproxy` is busy applying a heavy initial snapshot (`active.version == 0`) and MCP restarts
+    // mid-flight, the reconnected MCP will push another snapshot. Dropping the concurrent write and
+    // immediately returning `Ok(0)` causes MCP to see `version == 0` and re-push snapshots until
+    // protocol backoff kicks in (up to 24s) or the in-flight apply finishes. Returning `Err` would
+    // trigger the exact same snapshot retries while also incrementing MCP error counters.
+    // Fix in protocol v2: introduce an explicit `APPLYING` / `BUSY` ACK status so MCP waits without
+    // retrying, or serialize stream reads/ACKs behind a single sequential apply queue.
     pub fn apply_delta_batch(
         &self,
         expected_from: Option<u64>,
@@ -151,6 +159,7 @@ impl ConfigManager {
         let Some(_guard) = self.try_begin_apply() else {
             return Ok(self.active.load().version);
         };
+
         let mut next: ConfigSnapshot = (**self.active.load()).clone();
 
         if let Some(from_ver) = expected_from

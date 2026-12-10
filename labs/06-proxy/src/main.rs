@@ -29,6 +29,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::LocalSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
+use uuid::Uuid;
 
 use crate::cert_store::{CertEntry, CertOp};
 use crate::config_state::{ConfigManager, ConfigOp, ConfigSnapshot, VersionedOp};
@@ -59,7 +60,7 @@ struct ConnContext {
     client_addr: SocketAddr,
     sni: Arc<str>,
     ja4: Option<Arc<str>>,
-    sni_shop: Option<Arc<ShopConfig>>,
+    sni_shop_uuid: Option<Uuid>,
     tls_version: &'static str,
 }
 
@@ -82,7 +83,7 @@ async fn handle_request(
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     state.total_requests.fetch_add(1, Ordering::Relaxed);
 
-    // 1. Extract & validate HTTP Host / :authority (rejects duplicates, empty hosts, and mismatches)
+    // 1. Extract & validate HTTP Host / :authority
     let Some(host) = extract_host(&req) else {
         return Ok(text_response(
             StatusCode::BAD_REQUEST,
@@ -90,7 +91,7 @@ async fn handle_request(
         ));
     };
 
-    // 2. Resolve target shop by Host (returns 404 if cert exists, e.g. e2e test, but shop doesn't)
+    // 2. Resolve fresh ShopConfig by Host from the latest snapshot
     let snap = state.config.load();
     let Some(host_shop) = snap.routes.find_by_host(host) else {
         return Ok(text_response(
@@ -100,8 +101,8 @@ async fn handle_request(
     };
 
     // 3. Tenant isolation: allows `example.com` <-> `www.example.com` on the same shop,
-    //    blocks hopping across different shops sharing a wildcard certificate!
-    if conn.sni_shop.as_ref().map(|s| s.uuid) != Some(host_shop.uuid) {
+    //    blocks hopping across different shops sharing a wildcard certificate
+    if conn.sni_shop_uuid != Some(host_shop.uuid) {
         return Ok(text_response(
             StatusCode::MISDIRECTED_REQUEST,
             format!(
@@ -111,7 +112,7 @@ async fn handle_request(
         ));
     }
 
-    // 4. Shop routing
+    // 4. L7 filters, header mutations & shop routing (always using fresh `&host_shop`)
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/hello") | (&Method::GET, "/") => {
             let body = format!(
@@ -180,7 +181,7 @@ async fn handle_connection(
 
     let trace_id: Arc<str> = tlvs
         .unique_id
-        .unwrap_or_else(|| Arc::from(uuid::Uuid::new_v4().to_string()));
+        .unwrap_or_else(|| Arc::from(Uuid::new_v4().to_string()));
 
     let Some(tlv_sni) = tlvs.authority else {
         eprintln!("[trace={trace_id} client={client_addr}] missing authority TLV from hlb");
@@ -195,15 +196,15 @@ async fn handle_connection(
     };
 
     // STAGE 2: Early Filter (runs BEFORE any TLS parsing or crypto!)
-    let sni_shop = {
+    let sni_shop_uuid = {
         let snap = state.config.load();
-        let sni_shop = snap.routes.find_by_host(&sni);
+        let sni_shop_uuid = snap.routes.find_by_host(&sni).map(|s| s.uuid);
 
         let filter_input = PreTlsInput {
             client_ip: client_addr.ip(),
             sni: &sni,
             ja4: tlvs.ja4.as_deref(),
-            shop_uuid: sni_shop.as_ref().map(|s| s.uuid),
+            shop_uuid: sni_shop_uuid,
         };
 
         match snap.pre_tls.evaluate(&filter_input) {
@@ -223,7 +224,7 @@ async fn handle_connection(
             }
         }
 
-        sni_shop
+        sni_shop_uuid
     };
 
     // STAGE 3: Standard TLS Handshake
@@ -267,7 +268,7 @@ async fn handle_connection(
         client_addr,
         sni,
         ja4: tlvs.ja4,
-        sni_shop,
+        sni_shop_uuid,
         tls_version,
     });
 
@@ -428,13 +429,12 @@ fn run_worker(
 
 fn strip_port(authority: &str) -> Option<&str> {
     if authority.starts_with('[') {
-        // IPv6 literals are not valid shop FQDNs
         return None;
     }
 
-    let host = match authority.rsplit_once(':') {
+    let host = match authority.split_once(':') {
         Some((h, port)) => {
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
                 return None;
             }
             h
@@ -446,7 +446,6 @@ fn strip_port(authority: &str) -> Option<&str> {
 }
 
 fn extract_host<B>(req: &Request<B>) -> Option<&str> {
-    // 1. Walk `Host` headers manually to reject duplicates (`> 1` -> 400 Bad Request)
     let mut host_iter = req.headers().get_all(HOST).iter();
     let header_host = match host_iter.next() {
         Some(raw) => {
@@ -458,14 +457,12 @@ fn extract_host<B>(req: &Request<B>) -> Option<&str> {
         None => None,
     };
 
-    // 2. Extract `:authority` / URI host ( reject IPv6 literals or empty hosts)
     let uri_host = match req.uri().host() {
         Some(h) if h.is_empty() || h.starts_with('[') => return None,
         Some(h) => Some(h),
         None => None,
     };
 
-    // 3. If BOTH `:authority` and `Host` are present, they MUST match case-insensitively!
     match (uri_host, header_host) {
         (Some(u), Some(h)) => u.eq_ignore_ascii_case(h).then_some(u),
         (Some(u), None) => Some(u),
@@ -483,7 +480,7 @@ fn text_response(status: StatusCode, text: String) -> Response<Full<Bytes>> {
 }
 
 fn seed_sandbox_data(config: &ConfigManager) -> Result<(), Box<dyn std::error::Error>> {
-    let shop_uuid = uuid::Uuid::parse_str("a0bf22c03494446fa7ab256a3d6fd3dc")?;
+    let shop_uuid = Uuid::parse_str("a0bf22c03494446fa7ab256a3d6fd3dc")?;
     let shop = ShopConfig::try_new(shop_uuid, ["example.com", "www.example.com"])?;
 
     let generated = rcgen::generate_simple_self_signed(vec![
@@ -493,7 +490,7 @@ fn seed_sandbox_data(config: &ConfigManager) -> Result<(), Box<dyn std::error::E
     let cert_pem = generated.cert.pem();
     let key_pem = generated.signing_key.serialize_pem();
 
-    let cert_uuid = uuid::Uuid::new_v4();
+    let cert_uuid = Uuid::new_v4();
     let cert_entry = CertEntry::try_new(
         cert_uuid,
         cert_pem.as_bytes(),

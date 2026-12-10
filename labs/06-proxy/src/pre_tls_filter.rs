@@ -73,8 +73,8 @@ pub enum ConditionKind {
 
 #[derive(Debug, Clone)]
 pub struct Condition {
-    pub negate: bool,
-    pub kind: ConditionKind,
+    negate: bool,
+    kind: ConditionKind,
 }
 
 impl Condition {

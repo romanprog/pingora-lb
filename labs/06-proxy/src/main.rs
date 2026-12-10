@@ -1,9 +1,3 @@
-mod cert_store;
-mod config_state;
-mod pre_tls_filter;
-mod prefixed_io;
-mod router;
-
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
@@ -15,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use http_body_util::Full;
 use hyper::body::Incoming;
-use hyper::header::HOST;
+use hyper::header::{HOST, HeaderValue};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -31,11 +25,12 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
-use crate::cert_store::{CertEntry, CertOp};
-use crate::config_state::{ConfigManager, ConfigOp, ConfigSnapshot, VersionedOp};
-use crate::pre_tls_filter::{PreTlsInput, PreTlsVerdict};
-use crate::prefixed_io::PrefixedStream;
-use crate::router::{RouteOp, ShopConfig};
+use hproxy_sandbox::cert_store::{CertEntry, CertOp};
+use hproxy_sandbox::config_state::{ConfigManager, ConfigOp, ConfigSnapshot, VersionedOp};
+use hproxy_sandbox::ip_set::IpSet;
+use hproxy_sandbox::pipeline::{ConnCtx, L7Ctx, L7Verdict, PreTlsVerdict, UpstreamTarget};
+use hproxy_sandbox::prefixed_io::PrefixedStream;
+use hproxy_sandbox::router::{RouteOp, ShopSpec};
 
 use proxy_v2::{ParseStatus, ProxyHeader};
 
@@ -55,15 +50,6 @@ struct GlobalState {
     config: Arc<ConfigManager>,
 }
 
-struct ConnContext {
-    trace_id: Arc<str>,
-    client_addr: SocketAddr,
-    sni: Arc<str>,
-    ja4: Option<Arc<str>>,
-    sni_shop_uuid: Option<Uuid>,
-    tls_version: &'static str,
-}
-
 #[derive(Clone, Copy)]
 struct LocalExec;
 
@@ -77,72 +63,128 @@ where
 }
 
 async fn handle_request(
-    req: Request<Incoming>,
-    conn: Arc<ConnContext>,
+    mut req: Request<Incoming>,
+    conn: Arc<ConnCtx>,
     state: Arc<GlobalState>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     state.total_requests.fetch_add(1, Ordering::Relaxed);
 
-    // 1. Extract & validate HTTP Host / :authority
-    let Some(host) = extract_host(&req) else {
-        return Ok(text_response(
+    // 1. Extract & validate HTTP Host / :authority (RFC 9112)
+    let Some(host_raw) = extract_host(&req) else {
+        return Ok(with_security_headers(text_response(
             StatusCode::BAD_REQUEST,
             "400 Bad Request: missing, duplicate, or invalid Host / :authority\n".to_owned(),
-        ));
+        )));
     };
+    // Copy host onto stack/small string so `req` can be mutably borrowed by the L7 pipeline.
+    let host = host_raw.to_owned();
 
-    // 2. Resolve fresh ShopConfig by Host from the latest snapshot
+    // 2. Load lock-free snapshot & resolve fresh ShopConfig by Host
     let snap = state.config.load();
-    let Some(host_shop) = snap.routes.find_by_host(host) else {
-        return Ok(text_response(
+    let Some(host_shop) = snap.routes.find_by_host(&host) else {
+        return Ok(with_security_headers(text_response(
             StatusCode::NOT_FOUND,
             format!("404 Unknown Shop Domain: {host}\n"),
-        ));
+        )));
     };
 
-    // 3. Tenant isolation: allows `example.com` <-> `www.example.com` on the same shop,
-    //    blocks hopping across different shops sharing a wildcard certificate
+    // 3. HTTP/2 wildcard cert tenant isolation
     if conn.sni_shop_uuid != Some(host_shop.uuid) {
-        return Ok(text_response(
+        return Ok(with_security_headers(text_response(
             StatusCode::MISDIRECTED_REQUEST,
             format!(
                 "421 Misdirected Request: SNI ({}) and Host ({host}) belong to different tenants\n",
                 conn.sni
             ),
-        ));
+        )));
     }
 
-    // 4. L7 filters, header mutations & shop routing (always using fresh `&host_shop`)
-    match (req.method(), req.uri().path()) {
-        (&Method::GET, "/hello") | (&Method::GET, "/") => {
-            let body = format!(
-                "hproxy L7 OK\n\
+    // 4. Execute compiled Global L7 Pipeline -> Per-Shop L7 Pipeline
+    let mut ctx = L7Ctx::new(&conn, host_shop.uuid, &host, true);
+
+    if let L7Verdict::Respond(resp) = snap.global_l7.run_incoming(&mut req, &mut ctx) {
+        return Ok(with_security_headers(resp));
+    }
+
+    if let L7Verdict::Respond(resp) = host_shop.l7.run_incoming(&mut req, &mut ctx) {
+        return Ok(with_security_headers(resp));
+    }
+
+    // 5. Phase D: Upstream dispatch (sandbox echo inspecting pipeline output & mutated headers)
+    let resp = match &ctx.upstream {
+        UpstreamTarget::AtsKetama => text_response(
+            StatusCode::OK,
+            format!(
+                "hproxy -> ATS Ketama Ring\n\
                  Config Version: {}\n\
-                 Trace-ID (from hlb): {}\n\
+                 Trace-ID: {}\n\
                  Shop UUID: {}\n\
-                 Client IP (PROXY v2): {}\n\
-                 SNI: {}\n\
-                 Host: {}\n\
-                 JA4: {}\n\
-                 TLS: {}\n\
-                 HTTP: {:?}\n",
+                 Real Client IP: {} (trusted_cdn={})\n\
+                 Flags: {:?}\n\
+                 Path: {}\n\
+                 X-project-uuid: {}\n\
+                 X-cache-gen: {}\n\
+                 X-db-master leaked?: {}\n",
                 snap.version,
                 conn.trace_id,
                 host_shop.uuid,
-                conn.client_addr,
-                conn.sni,
-                host,
-                conn.ja4.as_deref().unwrap_or("-"),
-                conn.tls_version,
-                req.version(),
-            );
-            Ok(text_response(StatusCode::OK, body))
-        }
-        _ => Ok(text_response(
-            StatusCode::NOT_FOUND,
-            format!("404 Not Found on shop {}\n", host_shop.uuid),
-        )),
-    }
+                ctx.real_ip,
+                conn.is_trusted_cdn,
+                ctx.flags,
+                req.uri().path(),
+                header_str(&req, "x-project-uuid"),
+                header_str(&req, "x-cache-gen"),
+                req.headers().contains_key("x-db-master"),
+            ),
+        ),
+        UpstreamTarget::Backend(backend_id) => match (req.method(), req.uri().path()) {
+            (&Method::GET, "/hello") | (&Method::GET, "/") => text_response(
+                StatusCode::OK,
+                format!(
+                    "hproxy -> Backend Pool '{backend_id}'\n\
+                     Config Version: {}\n\
+                     Trace-ID (from hlb): {}\n\
+                     Shop UUID: {}\n\
+                     TCP Peer (PROXY v2): {}\n\
+                     Real Client IP: {}\n\
+                     Flags: {:?}\n\
+                     SNI: {}\n\
+                     Host: {}\n\
+                     JA4: {}\n\
+                     TLS: {}\n\
+                     HTTP: {:?}\n\
+                     X-Bot-Whitelisted: {}\n\
+                     X-db-master present: {}\n",
+                    snap.version,
+                    conn.trace_id,
+                    host_shop.uuid,
+                    conn.peer_addr,
+                    ctx.real_ip,
+                    ctx.flags,
+                    conn.sni,
+                    host,
+                    conn.ja4.as_deref().unwrap_or("-"),
+                    conn.tls_version,
+                    req.version(),
+                    header_str(&req, "x-bot-whitelisted"),
+                    req.headers().contains_key("x-db-master"),
+                ),
+            ),
+            _ => text_response(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "404 Not Found on shop {} (backend {backend_id})\n",
+                    host_shop.uuid
+                ),
+            ),
+        },
+        UpstreamTarget::Unassigned => text_response(
+            StatusCode::BAD_GATEWAY,
+            "502 Bad Gateway: pipeline left upstream unassigned\n".to_owned(),
+        ),
+    };
+
+    Ok(with_security_headers(resp))
 }
 
 async fn handle_connection(
@@ -195,36 +237,34 @@ async fn handle_connection(
         tlv_sni
     };
 
-    // STAGE 2: Early Filter (runs BEFORE any TLS parsing or crypto!)
-    let sni_shop_uuid = {
+    // STAGE 2: Compiled Pre-TLS Pipeline (runs BEFORE any TLS parsing or crypto!)
+    let mut conn_ctx = {
         let snap = state.config.load();
         let sni_shop_uuid = snap.routes.find_by_host(&sni).map(|s| s.uuid);
+        let mut conn_ctx = ConnCtx::new(
+            Arc::clone(&trace_id),
+            client_addr,
+            Arc::clone(&sni),
+            tlvs.ja4,
+            sni_shop_uuid,
+        );
 
-        let filter_input = PreTlsInput {
-            client_ip: client_addr.ip(),
-            sni: &sni,
-            ja4: tlvs.ja4.as_deref(),
-            shop_uuid: sni_shop_uuid,
-        };
-
-        match snap.pre_tls.evaluate(&filter_input) {
-            PreTlsVerdict::Allow {
-                matched_shadow_rule,
-            } => {
-                if let Some(rule_id) = matched_shadow_rule {
+        match snap.pre_tls.run(&mut conn_ctx) {
+            PreTlsVerdict::Continue => {
+                if let Some(rule_id) = &conn_ctx.matched_shadow_rule {
                     eprintln!(
-                        "[SHADOW early-filter] matched rule={rule_id} ip={} sni={sni}",
+                        "[SHADOW pre-tls] matched rule={rule_id} ip={} sni={sni}",
                         client_addr.ip()
                     );
                 }
             }
-            PreTlsVerdict::Reject { rule_id } => {
-                eprintln!("[trace={trace_id} client={client_addr}] dropped by rule '{rule_id}'");
+            PreTlsVerdict::Reject { reason } => {
+                eprintln!("[trace={trace_id} client={client_addr}] pre-tls drop: '{reason}'");
                 return;
             }
         }
 
-        sni_shop_uuid
+        conn_ctx
     };
 
     // STAGE 3: Standard TLS Handshake
@@ -257,20 +297,13 @@ async fn handle_connection(
     }
 
     let is_h2 = tls_conn.alpn_protocol() == Some(ALPN_H2);
-    let tls_version = match tls_conn.protocol_version() {
+    conn_ctx.tls_version = match tls_conn.protocol_version() {
         Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
         Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
         _ => "unknown",
     };
 
-    let conn_ctx = Arc::new(ConnContext {
-        trace_id: Arc::clone(&trace_id),
-        client_addr,
-        sni,
-        ja4: tlvs.ja4,
-        sni_shop_uuid,
-        tls_version,
-    });
+    let conn_ctx = Arc::new(conn_ctx);
 
     // STAGE 4: Serve HTTP/2 or HTTP/1.x depending on negotiated ALPN
     let io = TokioIo::new(tls_stream);
@@ -471,6 +504,26 @@ fn extract_host<B>(req: &Request<B>) -> Option<&str> {
     }
 }
 
+fn header_str<'a, B>(req: &'a Request<B>, name: &str) -> &'a str {
+    req.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+}
+
+fn with_security_headers(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+    let headers = resp.headers_mut();
+    headers.insert(
+        "strict-transport-security",
+        HeaderValue::from_static("max-age=31536000; includeSubDomains; preload"),
+    );
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
 fn text_response(status: StatusCode, text: String) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
@@ -481,7 +534,15 @@ fn text_response(status: StatusCode, text: String) -> Response<Full<Bytes>> {
 
 fn seed_sandbox_data(config: &ConfigManager) -> Result<(), Box<dyn std::error::Error>> {
     let shop_uuid = Uuid::parse_str("a0bf22c03494446fa7ab256a3d6fd3dc")?;
-    let shop = ShopConfig::try_new(shop_uuid, ["example.com", "www.example.com"])?;
+    let shop = ShopSpec::try_new(shop_uuid, ["example.com", "www.example.com"], "bk-4-16-2")?
+        .with_headers([
+            ("x-project-uuid", "a0bf22c03494446fa7ab256a3d6fd3dc"),
+            ("x-cache-gen", "3"),
+            (
+                "x-db-master",
+                "mysql://a0bf22c0:secret@mysql-a:3306/a0bf22c0",
+            ),
+        ])?;
 
     let generated = rcgen::generate_simple_self_signed(vec![
         "example.com".to_owned(),
@@ -498,9 +559,21 @@ fn seed_sandbox_data(config: &ConfigManager) -> Result<(), Box<dyn std::error::E
         ["example.com", "*.example.com"],
     )?;
 
+    // Seed local loopback as whitelisted? Leave external test IP 203.0.113.99 blacklisted for testing.
+    let blacklist = IpSet::single("203.0.113.99".parse()?);
+    let cloudflare = IpSet::single("172.64.0.10".parse()?);
+
     config.apply_delta_batch(
         Some(0),
         [
+            VersionedOp {
+                version: 100_038,
+                op: ConfigOp::ReplaceCloudflareIps(cloudflare),
+            },
+            VersionedOp {
+                version: 100_039,
+                op: ConfigOp::ReplaceIpBlacklist(blacklist),
+            },
             VersionedOp {
                 version: 100_040,
                 op: ConfigOp::Route(RouteOp::Upsert(shop)),
@@ -573,4 +646,265 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = h.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hproxy_sandbox::pipeline::ClientFlags;
+    use hproxy_sandbox::router::ShopMode;
+
+    fn build_test_config() -> (ConfigManager, Uuid, Uuid) {
+        let mgr = ConfigManager::new(ConfigSnapshot::default());
+
+        let active_uuid = Uuid::parse_str("a0bf22c03494446fa7ab256a3d6fd3dc").unwrap();
+        let active_shop = ShopSpec::try_new(active_uuid, ["shop.example.com"], "bk-4-16-2")
+            .unwrap()
+            .with_headers([
+                ("x-project-uuid", "a0bf22c03494446fa7ab256a3d6fd3dc"),
+                ("x-cache-gen", "7"),
+                ("x-custom-tenant-var", "promo-2026"),
+            ])
+            .unwrap();
+
+        let maint_uuid = Uuid::parse_str("b1cf22c03494446fa7ab256a3d6fd3dc").unwrap();
+        let maint_shop = ShopSpec::try_new(maint_uuid, ["maint.example.com"], "bk-4-16-2")
+            .unwrap()
+            .with_mode(ShopMode::Maintenance)
+            .with_header("x-custom-tenant-var", "maint-shop")
+            .unwrap();
+
+        let cf_ips = IpSet::single("172.64.0.10".parse().unwrap());
+        let qa_whitelist = IpSet::single("95.67.96.146".parse().unwrap());
+        let bot_whitelist = IpSet::single("66.249.66.1".parse().unwrap());
+        let blacklist = IpSet::single("203.0.113.99".parse().unwrap());
+
+        mgr.apply_delta_batch(
+            Some(0),
+            [
+                VersionedOp {
+                    version: 1,
+                    op: ConfigOp::ReplaceCloudflareIps(cf_ips),
+                },
+                VersionedOp {
+                    version: 2,
+                    op: ConfigOp::ReplaceIpWhitelist(qa_whitelist),
+                },
+                VersionedOp {
+                    version: 3,
+                    op: ConfigOp::ReplaceBotWhitelist(bot_whitelist),
+                },
+                VersionedOp {
+                    version: 4,
+                    op: ConfigOp::ReplaceIpBlacklist(blacklist),
+                },
+                VersionedOp {
+                    version: 5,
+                    op: ConfigOp::Route(RouteOp::Upsert(active_shop)),
+                },
+                VersionedOp {
+                    version: 6,
+                    op: ConfigOp::Route(RouteOp::Upsert(maint_shop)),
+                },
+            ],
+        )
+        .unwrap();
+
+        (mgr, active_uuid, maint_uuid)
+    }
+
+    #[test]
+    fn pre_tls_drops_direct_blacklisted_ip_but_allows_cloudflare_peer() {
+        let (mgr, shop_uuid, _) = build_test_config();
+        let snap = mgr.load();
+
+        // 1. Direct connection from blacklisted botnet IP -> dropped before TLS
+        let mut bad_conn = ConnCtx::new(
+            Arc::from("trace-1"),
+            "203.0.113.99:51234".parse().unwrap(),
+            Arc::from("shop.example.com"),
+            None,
+            Some(shop_uuid),
+        );
+        assert!(matches!(
+            snap.pre_tls.run(&mut bad_conn),
+            PreTlsVerdict::Reject { .. }
+        ));
+
+        // 2. Cloudflare edge IP -> allowed through Pre-TLS and flagged `is_trusted_cdn = true`
+        let mut cf_conn = ConnCtx::new(
+            Arc::from("trace-2"),
+            "172.64.0.10:443".parse().unwrap(),
+            Arc::from("shop.example.com"),
+            None,
+            Some(shop_uuid),
+        );
+        assert_eq!(snap.pre_tls.run(&mut cf_conn), PreTlsVerdict::Continue);
+        assert!(cf_conn.is_trusted_cdn);
+    }
+
+    #[test]
+    fn cloudflare_multiplexed_h2_blocks_blacklisted_buyer_and_allows_clean_buyer() {
+        let (mgr, shop_uuid, _) = build_test_config();
+        let snap = mgr.load();
+        let shop = snap.routes.find_by_host("shop.example.com").unwrap();
+
+        let mut cf_conn = ConnCtx::new(
+            Arc::from("trace-cf"),
+            "172.64.0.10:443".parse().unwrap(),
+            Arc::from("shop.example.com"),
+            None,
+            Some(shop_uuid),
+        );
+        assert_eq!(snap.pre_tls.run(&mut cf_conn), PreTlsVerdict::Continue);
+
+        // Stream 1 on H2 connection: blacklisted buyer via CF-Connecting-IP -> 403 at L7
+        let mut bad_req = Request::builder()
+            .uri("/catalog")
+            .header("host", "shop.example.com")
+            .header("cf-connecting-ip", "203.0.113.99")
+            .body(())
+            .unwrap();
+        let mut bad_ctx = L7Ctx::new(&cf_conn, shop_uuid, "shop.example.com", true);
+        match snap.global_l7.run(&mut bad_req, &mut bad_ctx) {
+            L7Verdict::Respond(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+            L7Verdict::Continue => panic!("expected 403 for blacklisted CF-Connecting-IP"),
+        }
+
+        // Stream 2 on same H2 connection: Googlebot via CF-Connecting-IP -> allowed + BOT_WHITELISTED
+        let mut bot_req = Request::builder()
+            .uri("/catalog")
+            .header("host", "shop.example.com")
+            .header("cf-connecting-ip", "66.249.66.1")
+            .body(())
+            .unwrap();
+        let mut bot_ctx = L7Ctx::new(&cf_conn, shop_uuid, "shop.example.com", true);
+        assert!(matches!(
+            snap.global_l7.run(&mut bot_req, &mut bot_ctx),
+            L7Verdict::Continue
+        ));
+        assert!(matches!(
+            shop.l7.run(&mut bot_req, &mut bot_ctx),
+            L7Verdict::Continue
+        ));
+        assert!(bot_ctx.flags.contains(ClientFlags::BOT_WHITELISTED));
+        assert_eq!(header_str(&bot_req, "x-real-ip"), "66.249.66.1");
+        assert_eq!(header_str(&bot_req, "x-bot-whitelisted"), "true");
+    }
+
+    #[test]
+    fn dynamic_shop_headers_and_ats_vs_backend_routing_work() {
+        let (mgr, shop_uuid, _) = build_test_config();
+        let snap = mgr.load();
+        let shop = snap.routes.find_by_host("shop.example.com").unwrap();
+
+        let mut conn = ConnCtx::new(
+            Arc::from("trace-ats"),
+            "198.51.100.25:50000".parse().unwrap(),
+            Arc::from("shop.example.com"),
+            None,
+            Some(shop_uuid),
+        );
+        assert_eq!(snap.pre_tls.run(&mut conn), PreTlsVerdict::Continue);
+
+        // 1. Static CDN image -> routed to AtsKetama + receives dynamic MCP headers
+        let mut img_req = Request::builder()
+            .uri("/content/images/12/400x400l80nn0/shoe.webp")
+            .header("host", "shop.example.com")
+            .body(())
+            .unwrap();
+        let mut img_ctx = L7Ctx::new(&conn, shop_uuid, "shop.example.com", true);
+        assert!(matches!(
+            snap.global_l7.run(&mut img_req, &mut img_ctx),
+            L7Verdict::Continue
+        ));
+        assert!(matches!(
+            shop.l7.run(&mut img_req, &mut img_ctx),
+            L7Verdict::Continue
+        ));
+        assert_eq!(img_ctx.upstream, UpstreamTarget::AtsKetama);
+        assert_eq!(header_str(&img_req, "x-cache-gen"), "7");
+        assert_eq!(header_str(&img_req, "x-custom-tenant-var"), "promo-2026");
+
+        // 2. Dynamic HTML route -> routed to Backend("bk-4-16-2") + receives dynamic MCP headers
+        let mut dyn_req = Request::builder()
+            .uri("/shoes/")
+            .header("host", "shop.example.com")
+            .body(())
+            .unwrap();
+        let mut dyn_ctx = L7Ctx::new(&conn, shop_uuid, "shop.example.com", true);
+        assert!(matches!(
+            snap.global_l7.run(&mut dyn_req, &mut dyn_ctx),
+            L7Verdict::Continue
+        ));
+        assert!(matches!(
+            shop.l7.run(&mut dyn_req, &mut dyn_ctx),
+            L7Verdict::Continue
+        ));
+        assert_eq!(
+            dyn_ctx.upstream,
+            UpstreamTarget::Backend(Arc::from("bk-4-16-2"))
+        );
+        assert_eq!(header_str(&dyn_req, "x-custom-tenant-var"), "promo-2026");
+    }
+
+    #[test]
+    fn whitelisted_qa_bypasses_maintenance_and_denied_paths_block_internal_endpoints() {
+        let (mgr, _, maint_uuid) = build_test_config();
+        let snap = mgr.load();
+        let maint_shop = snap.routes.find_by_host("maint.example.com").unwrap();
+
+        // Public visitor gets 503 on maintenance shop
+        let pub_conn = ConnCtx::new(
+            Arc::from("trace-pub"),
+            "198.51.100.77:50000".parse().unwrap(),
+            Arc::from("maint.example.com"),
+            None,
+            Some(maint_uuid),
+        );
+        let mut pub_req = Request::builder().uri("/").body(()).unwrap();
+        let mut pub_ctx = L7Ctx::new(&pub_conn, maint_uuid, "maint.example.com", true);
+        assert!(matches!(
+            snap.global_l7.run(&mut pub_req, &mut pub_ctx),
+            L7Verdict::Continue
+        ));
+        match maint_shop.l7.run(&mut pub_req, &mut pub_ctx) {
+            L7Verdict::Respond(resp) => assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE),
+            L7Verdict::Continue => panic!("expected 503 maintenance page"),
+        }
+
+        // QA whitelisted visitor bypasses 503 maintenance AND still selects backend!
+        let qa_conn = ConnCtx::new(
+            Arc::from("trace-qa"),
+            "95.67.96.146:50000".parse().unwrap(),
+            Arc::from("maint.example.com"),
+            None,
+            Some(maint_uuid),
+        );
+        let mut qa_req = Request::builder().uri("/").body(()).unwrap();
+        let mut qa_ctx = L7Ctx::new(&qa_conn, maint_uuid, "maint.example.com", true);
+        assert!(matches!(
+            snap.global_l7.run(&mut qa_req, &mut qa_ctx),
+            L7Verdict::Continue
+        ));
+        assert!(matches!(
+            maint_shop.l7.run(&mut qa_req, &mut qa_ctx),
+            L7Verdict::Continue
+        ));
+        assert_eq!(
+            qa_ctx.upstream,
+            UpstreamTarget::Backend(Arc::from("bk-4-16-2"))
+        );
+
+        // Even QA gets 403 on denied internal prefix `/Horoshop_Services/health` (case-insensitive)
+        let mut denied_req = Request::builder()
+            .uri("/Horoshop_Services/health")
+            .body(())
+            .unwrap();
+        let mut denied_ctx = L7Ctx::new(&qa_conn, maint_uuid, "maint.example.com", true);
+        match snap.global_l7.run(&mut denied_req, &mut denied_ctx) {
+            L7Verdict::Respond(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+            L7Verdict::Continue => panic!("expected 403 on denied path"),
+        }
+    }
 }

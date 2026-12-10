@@ -25,8 +25,7 @@ tls-hello = { path = "crates/tls-hello" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+elided_lifetimes_in_paths = "warn"
 
 [workspace.lints.clippy]
-all = "warn"
-unsafe_code = "deny"
-elided_lifetimes_in_paths = "warn"
+all = { level = "warn", priority = -1 }

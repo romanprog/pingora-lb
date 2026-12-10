@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
+use crate::ip_set::IpSet;
+
 /// Zero-allocation connection metadata available before TLS handshake completion.
 pub struct PreTlsInput<'a> {
     pub client_ip: IpAddr,
@@ -12,9 +14,9 @@ pub struct PreTlsInput<'a> {
     pub shop_uuid: Option<Uuid>,
 }
 
-/// Evaluation result of the pre-TLS filter chain.
+/// Evaluation result of `PreTlsRuleSet`.
 #[derive(Debug, PartialEq, Eq)]
-pub enum PreTlsVerdict {
+pub enum RuleVerdict {
     Allow {
         matched_shadow_rule: Option<Arc<str>>,
     },
@@ -29,7 +31,7 @@ pub enum RuleMode {
     Shadow,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StrMatcher {
     Exact(Arc<str>),
     Prefix(Arc<str>),
@@ -64,14 +66,14 @@ impl StrMatcher {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConditionKind {
-    ClientIp(IpAddr),
+    ClientIp(IpSet),
     Sni(StrMatcher),
     Ja4(StrMatcher),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Condition {
     negate: bool,
     kind: ConditionKind,
@@ -89,7 +91,7 @@ impl Condition {
     #[inline]
     pub fn evaluate(&self, input: &PreTlsInput<'_>) -> bool {
         let raw_match = match &self.kind {
-            ConditionKind::ClientIp(ip) => input.client_ip == *ip,
+            ConditionKind::ClientIp(ips) => ips.contains(input.client_ip),
             ConditionKind::Sni(m) => m.matches(input.sni),
             ConditionKind::Ja4(m) => match input.ja4 {
                 Some(ja4) => m.matches(ja4),
@@ -101,16 +103,20 @@ impl Condition {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreTlsRule {
     pub id: Arc<str>,
     pub shop_scope: Option<Uuid>,
     pub mode: RuleMode,
+    pub skip_trusted_cdn: bool,
     pub when: Vec<Condition>,
 }
 
 impl PreTlsRule {
-    pub fn matches(&self, input: &PreTlsInput<'_>) -> bool {
+    pub fn matches(&self, input: &PreTlsInput<'_>, is_trusted_cdn: bool) -> bool {
+        if self.skip_trusted_cdn && is_trusted_cdn {
+            return false;
+        }
         if let Some(target_shop) = self.shop_scope
             && input.shop_uuid != Some(target_shop)
         {
@@ -121,24 +127,30 @@ impl PreTlsRule {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PreTlsRuleSet {
-    rules: Vec<PreTlsRule>,
+    rules: Box<[PreTlsRule]>,
 }
 
 impl PreTlsRuleSet {
     pub fn new(rules: Vec<PreTlsRule>) -> Self {
-        Self { rules }
+        Self {
+            rules: rules.into_boxed_slice(),
+        }
     }
 
-    pub fn evaluate(&self, input: &PreTlsInput<'_>) -> PreTlsVerdict {
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn evaluate(&self, input: &PreTlsInput<'_>, is_trusted_cdn: bool) -> RuleVerdict {
         let mut matched_shadow_rule = None;
 
         for rule in &self.rules {
-            if rule.matches(input) {
+            if rule.matches(input, is_trusted_cdn) {
                 match rule.mode {
                     RuleMode::Enforce => {
-                        return PreTlsVerdict::Reject {
+                        return RuleVerdict::Reject {
                             rule_id: Arc::clone(&rule.id),
                         };
                     }
@@ -149,7 +161,7 @@ impl PreTlsRuleSet {
             }
         }
 
-        PreTlsVerdict::Allow {
+        RuleVerdict::Allow {
             matched_shadow_rule,
         }
     }

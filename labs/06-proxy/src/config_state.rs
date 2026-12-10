@@ -3,30 +3,109 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::{ArcSwap, Guard};
+use bytes::Bytes;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use thiserror::Error;
 
 use crate::cert_store::{CertError, CertOp, CertTable};
+use crate::filters::ats_route::AtsRouteFilter;
+use crate::filters::blacklist::L7BlacklistFilter;
+use crate::filters::denied_paths::DeniedPathsFilter;
+use crate::filters::pre_tls::{PreTlsBlacklistFilter, PreTlsIpFlagsFilter, PreTlsRulesFilter};
+use crate::filters::real_ip::RealIpAndFlagsFilter;
+use crate::ip_set::IpSet;
+use crate::pipeline::{ClientFlags, L7Pipeline, PreTlsPipeline};
 use crate::pre_tls_filter::PreTlsRuleSet;
 use crate::router::{RouteError, RouteOp, RoutingTable};
+
+const DEFAULT_BLOCKED_HTML: &[u8] =
+    b"<!doctype html><html><body><h1>429 Store Temporarily Blocked</h1></body></html>\n";
+const DEFAULT_MAINTENANCE_HTML: &[u8] =
+    b"<!doctype html><html><body><h1>503 Store Under Maintenance</h1></body></html>\n";
+const DEFAULT_DENIED_PREFIX: &str = "/horoshop_services/";
 
 #[derive(Debug, Clone)]
 pub struct ConfigSnapshot {
     pub version: u64,
     pub routes: Arc<RoutingTable>,
     pub certs: Arc<CertTable>,
-    pub pre_tls: Arc<PreTlsRuleSet>,
+
+    // Immutable global data tables (swapped atomically when MCP pushes full list replacements)
+    pub cloudflare_ips: Arc<IpSet>,
+    pub ip_whitelist: Arc<IpSet>,
+    pub bot_whitelist: Arc<IpSet>,
+    pub ip_blacklist: Arc<IpSet>,
+    pub denied_prefixes: Arc<[Arc<str>]>,
+    pub pre_tls_rules: Arc<PreTlsRuleSet>,
+    pub blocked_html: Bytes,
+    pub maintenance_html: Bytes,
+
+    // Compiled global execution pipelines (rebuilt only when global inputs change)
+    pub pre_tls: Arc<PreTlsPipeline>,
+    pub global_l7: Arc<L7Pipeline>,
 }
 
 impl Default for ConfigSnapshot {
     fn default() -> Self {
-        Self {
+        let mut snap = Self {
             version: 0,
             routes: Arc::new(RoutingTable::default()),
             certs: Arc::new(CertTable::default()),
-            pre_tls: Arc::new(PreTlsRuleSet::default()),
+            cloudflare_ips: Arc::new(IpSet::default()),
+            ip_whitelist: Arc::new(IpSet::default()),
+            bot_whitelist: Arc::new(IpSet::default()),
+            ip_blacklist: Arc::new(IpSet::default()),
+            denied_prefixes: Arc::from([Arc::from(DEFAULT_DENIED_PREFIX)]),
+            pre_tls_rules: Arc::new(PreTlsRuleSet::default()),
+            blocked_html: Bytes::from_static(DEFAULT_BLOCKED_HTML),
+            maintenance_html: Bytes::from_static(DEFAULT_MAINTENANCE_HTML),
+            pre_tls: Arc::new(PreTlsPipeline::default()),
+            global_l7: Arc::new(L7Pipeline::default()),
+        };
+        snap.pre_tls = Arc::new(snap.compile_pre_tls());
+        snap.global_l7 = Arc::new(snap.compile_global_l7());
+        snap
+    }
+}
+
+impl ConfigSnapshot {
+    pub fn compile_pre_tls(&self) -> PreTlsPipeline {
+        let mut builder = PreTlsPipeline::builder();
+        builder.push(PreTlsIpFlagsFilter::new(
+            Arc::clone(&self.cloudflare_ips),
+            Arc::clone(&self.ip_whitelist),
+        ));
+        if !self.ip_blacklist.is_empty() {
+            builder.push(PreTlsBlacklistFilter::new(Arc::clone(&self.ip_blacklist)));
         }
+        if !self.pre_tls_rules.is_empty() {
+            builder.push(PreTlsRulesFilter::new(Arc::clone(&self.pre_tls_rules)));
+        }
+        builder.build()
+    }
+
+    pub fn compile_global_l7(&self) -> L7Pipeline {
+        let mut builder = L7Pipeline::builder();
+        builder.push(RealIpAndFlagsFilter::new(
+            Arc::clone(&self.ip_whitelist),
+            Arc::clone(&self.bot_whitelist),
+        ));
+
+        let denied = DeniedPathsFilter::new(self.denied_prefixes.iter().map(AsRef::as_ref));
+        if !denied.is_empty() {
+            builder.push(denied);
+        }
+
+        if !self.ip_blacklist.is_empty() {
+            builder.push(L7BlacklistFilter::new(
+                Arc::clone(&self.ip_blacklist),
+                ClientFlags::WHITELISTED,
+            ));
+        }
+
+        builder.push(AtsRouteFilter);
+        builder.build()
     }
 }
 
@@ -34,6 +113,11 @@ impl Default for ConfigSnapshot {
 pub enum ConfigOp {
     Route(RouteOp),
     Cert(CertOp),
+    ReplaceCloudflareIps(IpSet),
+    ReplaceIpWhitelist(IpSet),
+    ReplaceBotWhitelist(IpSet),
+    ReplaceIpBlacklist(IpSet),
+    ReplaceDeniedPrefixes(Vec<Arc<str>>),
     ReplacePreTlsRules(PreTlsRuleSet),
     VersionUpdateOnly,
 }
@@ -134,23 +218,21 @@ impl ConfigManager {
         Some(ApplyGuard(&self.applying))
     }
 
-    pub fn replace_snapshot(&self, snapshot: ConfigSnapshot) -> Result<u64, ApplyError> {
+    pub fn replace_snapshot(&self, mut snapshot: ConfigSnapshot) -> Result<u64, ApplyError> {
         let Some(_guard) = self.try_begin_apply() else {
             return Ok(self.active.load().version);
         };
+
+        snapshot.pre_tls = Arc::new(snapshot.compile_pre_tls());
+        snapshot.global_l7 = Arc::new(snapshot.compile_global_l7());
 
         let ver = snapshot.version;
         self.active.store(Arc::new(snapshot));
         Ok(ver)
     }
-    // TODO(protocol-v2): Handle MCP restart during a long-running initial snapshot apply.
-    // If `hproxy` is busy applying a heavy initial snapshot (`active.version == 0`) and MCP restarts
-    // mid-flight, the reconnected MCP will push another snapshot. Dropping the concurrent write and
-    // immediately returning `Ok(0)` causes MCP to see `version == 0` and re-push snapshots until
-    // protocol backoff kicks in (up to 24s) or the in-flight apply finishes. Returning `Err` would
-    // trigger the exact same snapshot retries while also incrementing MCP error counters.
-    // Fix in protocol v2: introduce an explicit `APPLYING` / `BUSY` ACK status so MCP waits without
-    // retrying, or serialize stream reads/ACKs behind a single sequential apply queue.
+
+    // TODO(protocol-v2): Introduce explicit `APPLYING` / `BUSY` ACK status or sequential apply queue
+    // so MCP does not re-push heavy initial snapshots if MCP reconnects while `active.version == 0`.
     pub fn apply_delta_batch(
         &self,
         expected_from: Option<u64>,
@@ -176,6 +258,9 @@ impl ConfigManager {
             return Err(err);
         }
 
+        let mut rebuild_pre_tls = false;
+        let mut rebuild_global_l7 = false;
+
         for step in ops {
             if step.version <= next.version {
                 return Err(ApplyError {
@@ -188,9 +273,10 @@ impl ConfigManager {
             }
 
             match step.op {
-                ConfigOp::Route(RouteOp::Upsert(shop)) => {
+                ConfigOp::Route(RouteOp::Upsert(spec)) => {
+                    let compiled_shop = spec.compile(&next.blocked_html, &next.maintenance_html);
                     Arc::make_mut(&mut next.routes)
-                        .upsert(shop)
+                        .upsert(compiled_shop)
                         .map_err(|e| ApplyError {
                             failed_version: step.version,
                             kind: ApplyErrorKind::Route(e),
@@ -210,13 +296,43 @@ impl ConfigManager {
                 ConfigOp::Cert(CertOp::Remove(cert_id)) => {
                     Arc::make_mut(&mut next.certs).remove(cert_id);
                 }
+                ConfigOp::ReplaceCloudflareIps(ips) => {
+                    next.cloudflare_ips = Arc::new(ips);
+                    rebuild_pre_tls = true;
+                }
+                ConfigOp::ReplaceIpWhitelist(ips) => {
+                    next.ip_whitelist = Arc::new(ips);
+                    rebuild_pre_tls = true;
+                    rebuild_global_l7 = true;
+                }
+                ConfigOp::ReplaceBotWhitelist(ips) => {
+                    next.bot_whitelist = Arc::new(ips);
+                    rebuild_global_l7 = true;
+                }
+                ConfigOp::ReplaceIpBlacklist(ips) => {
+                    next.ip_blacklist = Arc::new(ips);
+                    rebuild_pre_tls = true;
+                    rebuild_global_l7 = true;
+                }
+                ConfigOp::ReplaceDeniedPrefixes(prefixes) => {
+                    next.denied_prefixes = Arc::from(prefixes);
+                    rebuild_global_l7 = true;
+                }
                 ConfigOp::ReplacePreTlsRules(rules) => {
-                    next.pre_tls = Arc::new(rules);
+                    next.pre_tls_rules = Arc::new(rules);
+                    rebuild_pre_tls = true;
                 }
                 ConfigOp::VersionUpdateOnly => {}
             }
 
             next.version = step.version;
+        }
+
+        if rebuild_pre_tls {
+            next.pre_tls = Arc::new(next.compile_pre_tls());
+        }
+        if rebuild_global_l7 {
+            next.global_l7 = Arc::new(next.compile_global_l7());
         }
 
         let committed_version = next.version;

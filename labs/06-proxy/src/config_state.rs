@@ -9,14 +9,16 @@ use rustls::sign::CertifiedKey;
 use thiserror::Error;
 
 use crate::cert_store::{CertError, CertOp, CertTable};
-use crate::filters::ats_route::AtsRouteFilter;
+use crate::filters::acme_route::AcmeTechRouteFilter;
 use crate::filters::blacklist::L7BlacklistFilter;
 use crate::filters::denied_paths::DeniedPathsFilter;
 use crate::filters::pre_tls::{PreTlsBlacklistFilter, PreTlsIpFlagsFilter, PreTlsRulesFilter};
-use crate::filters::real_ip::RealIpAndFlagsFilter;
+use crate::filters::real_ip::RealIpFilter;
+use crate::filters::shop::LongRunningMatch;
 use crate::ip_set::IpSet;
-use crate::pipeline::{ClientFlags, L7Pipeline, PreTlsPipeline};
+use crate::pipeline::{L7Pipeline, PreTlsPipeline};
 use crate::pre_tls_filter::PreTlsRuleSet;
+use crate::response_cache::ResponseCache;
 use crate::router::{RouteError, RouteOp, RoutingTable};
 
 const DEFAULT_BLOCKED_HTML: &[u8] =
@@ -31,18 +33,24 @@ pub struct ConfigSnapshot {
     pub routes: Arc<RoutingTable>,
     pub certs: Arc<CertTable>,
 
-    // Immutable global data tables (swapped atomically when MCP pushes full list replacements)
+    // Unified immutable IP lists & global rules from MCP
     pub cloudflare_ips: Arc<IpSet>,
     pub ip_whitelist: Arc<IpSet>,
-    pub bot_whitelist: Arc<IpSet>,
     pub ip_blacklist: Arc<IpSet>,
     pub denied_prefixes: Arc<[Arc<str>]>,
+    pub long_running_routes: Arc<[LongRunningMatch]>,
     pub pre_tls_rules: Arc<PreTlsRuleSet>,
     pub blocked_html: Bytes,
     pub maintenance_html: Bytes,
 
+    // Shared stateful short-TTL in-memory micro-cache (carried over across config updates!)
+    pub response_cache: Arc<ResponseCache>,
+
     // Compiled global execution pipelines (rebuilt only when global inputs change)
     pub pre_tls: Arc<PreTlsPipeline>,
+    /// Runs BEFORE shop lookup (`RealIpFilter` -> `DeniedPathsFilter` -> `AcmeTechRouteFilter`).
+    pub pre_shop_l7: Arc<L7Pipeline>,
+    /// Runs AFTER shop lookup & `421` check (`L7BlacklistFilter`, plus future GeoIP/RateLimits/Captcha).
     pub global_l7: Arc<L7Pipeline>,
 }
 
@@ -54,16 +62,21 @@ impl Default for ConfigSnapshot {
             certs: Arc::new(CertTable::default()),
             cloudflare_ips: Arc::new(IpSet::default()),
             ip_whitelist: Arc::new(IpSet::default()),
-            bot_whitelist: Arc::new(IpSet::default()),
             ip_blacklist: Arc::new(IpSet::default()),
             denied_prefixes: Arc::from([Arc::from(DEFAULT_DENIED_PREFIX)]),
+            long_running_routes: Arc::from([LongRunningMatch::Prefix(Arc::from(
+                "/priceListImport/",
+            ))]),
             pre_tls_rules: Arc::new(PreTlsRuleSet::default()),
             blocked_html: Bytes::from_static(DEFAULT_BLOCKED_HTML),
             maintenance_html: Bytes::from_static(DEFAULT_MAINTENANCE_HTML),
+            response_cache: Arc::new(ResponseCache::default()),
             pre_tls: Arc::new(PreTlsPipeline::default()),
+            pre_shop_l7: Arc::new(L7Pipeline::default()),
             global_l7: Arc::new(L7Pipeline::default()),
         };
         snap.pre_tls = Arc::new(snap.compile_pre_tls());
+        snap.pre_shop_l7 = Arc::new(snap.compile_pre_shop_l7());
         snap.global_l7 = Arc::new(snap.compile_global_l7());
         snap
     }
@@ -85,26 +98,24 @@ impl ConfigSnapshot {
         builder.build()
     }
 
-    pub fn compile_global_l7(&self) -> L7Pipeline {
+    pub fn compile_pre_shop_l7(&self) -> L7Pipeline {
         let mut builder = L7Pipeline::builder();
-        builder.push(RealIpAndFlagsFilter::new(
-            Arc::clone(&self.ip_whitelist),
-            Arc::clone(&self.bot_whitelist),
-        ));
+        builder.push(RealIpFilter::new(Arc::clone(&self.ip_whitelist)));
 
         let denied = DeniedPathsFilter::new(self.denied_prefixes.iter().map(AsRef::as_ref));
         if !denied.is_empty() {
             builder.push(denied);
         }
 
-        if !self.ip_blacklist.is_empty() {
-            builder.push(L7BlacklistFilter::new(
-                Arc::clone(&self.ip_blacklist),
-                ClientFlags::WHITELISTED,
-            ));
-        }
+        builder.push(AcmeTechRouteFilter);
+        builder.build()
+    }
 
-        builder.push(AtsRouteFilter);
+    pub fn compile_global_l7(&self) -> L7Pipeline {
+        let mut builder = L7Pipeline::builder();
+        if !self.ip_blacklist.is_empty() {
+            builder.push(L7BlacklistFilter::new(Arc::clone(&self.ip_blacklist)));
+        }
         builder.build()
     }
 }
@@ -115,7 +126,6 @@ pub enum ConfigOp {
     Cert(CertOp),
     ReplaceCloudflareIps(IpSet),
     ReplaceIpWhitelist(IpSet),
-    ReplaceBotWhitelist(IpSet),
     ReplaceIpBlacklist(IpSet),
     ReplaceDeniedPrefixes(Vec<Arc<str>>),
     ReplacePreTlsRules(PreTlsRuleSet),
@@ -223,7 +233,10 @@ impl ConfigManager {
             return Ok(self.active.load().version);
         };
 
+        // Preserve active in-memory response cache across full snapshots.
+        snapshot.response_cache = Arc::clone(&self.active.load().response_cache);
         snapshot.pre_tls = Arc::new(snapshot.compile_pre_tls());
+        snapshot.pre_shop_l7 = Arc::new(snapshot.compile_pre_shop_l7());
         snapshot.global_l7 = Arc::new(snapshot.compile_global_l7());
 
         let ver = snapshot.version;
@@ -259,6 +272,7 @@ impl ConfigManager {
         }
 
         let mut rebuild_pre_tls = false;
+        let mut rebuild_pre_shop_l7 = false;
         let mut rebuild_global_l7 = false;
 
         for step in ops {
@@ -274,7 +288,12 @@ impl ConfigManager {
 
             match step.op {
                 ConfigOp::Route(RouteOp::Upsert(spec)) => {
-                    let compiled_shop = spec.compile(&next.blocked_html, &next.maintenance_html);
+                    let compiled_shop = spec.compile(
+                        &next.blocked_html,
+                        &next.maintenance_html,
+                        &next.long_running_routes,
+                        &next.response_cache,
+                    );
                     Arc::make_mut(&mut next.routes)
                         .upsert(compiled_shop)
                         .map_err(|e| ApplyError {
@@ -303,11 +322,7 @@ impl ConfigManager {
                 ConfigOp::ReplaceIpWhitelist(ips) => {
                     next.ip_whitelist = Arc::new(ips);
                     rebuild_pre_tls = true;
-                    rebuild_global_l7 = true;
-                }
-                ConfigOp::ReplaceBotWhitelist(ips) => {
-                    next.bot_whitelist = Arc::new(ips);
-                    rebuild_global_l7 = true;
+                    rebuild_pre_shop_l7 = true;
                 }
                 ConfigOp::ReplaceIpBlacklist(ips) => {
                     next.ip_blacklist = Arc::new(ips);
@@ -316,7 +331,7 @@ impl ConfigManager {
                 }
                 ConfigOp::ReplaceDeniedPrefixes(prefixes) => {
                     next.denied_prefixes = Arc::from(prefixes);
-                    rebuild_global_l7 = true;
+                    rebuild_pre_shop_l7 = true;
                 }
                 ConfigOp::ReplacePreTlsRules(rules) => {
                     next.pre_tls_rules = Arc::new(rules);
@@ -330,6 +345,9 @@ impl ConfigManager {
 
         if rebuild_pre_tls {
             next.pre_tls = Arc::new(next.compile_pre_tls());
+        }
+        if rebuild_pre_shop_l7 {
+            next.pre_shop_l7 = Arc::new(next.compile_pre_shop_l7());
         }
         if rebuild_global_l7 {
             next.global_l7 = Arc::new(next.compile_global_l7());

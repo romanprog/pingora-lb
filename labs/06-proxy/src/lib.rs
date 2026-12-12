@@ -5,4 +5,5 @@ pub mod ip_set;
 pub mod pipeline;
 pub mod pre_tls_filter;
 pub mod prefixed_io;
+pub mod response_cache;
 pub mod router;

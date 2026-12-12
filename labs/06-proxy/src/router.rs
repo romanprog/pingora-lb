@@ -8,10 +8,16 @@ use imbl::HashMap;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::filters::edge_headers::MandatoryHeadersFilter;
+use crate::filters::ats_route::AtsRouteFilter;
+use crate::filters::real_ip::is_reserved_edge_header;
+use crate::filters::response_cache::ResponseCacheFilter;
 use crate::filters::set_headers::SetHeadersFilter;
-use crate::filters::shop::{BackendSelectFilter, StaticPageFilter};
+use crate::filters::shop::{
+    ApiV2BackendRouteFilter, DefaultBackendRouteFilter, LongRunningMatch, LongRunningRouteFilter,
+    StaticPageFilter,
+};
 use crate::pipeline::L7Pipeline;
+use crate::response_cache::ResponseCache;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Domain(Arc<str>);
@@ -61,6 +67,9 @@ pub enum RouteError {
         reason: String,
     },
 
+    #[error("Shop {shop_uuid} attempted to override reserved edge header '{name}'")]
+    ReservedEdgeHeader { shop_uuid: Uuid, name: String },
+
     #[error("Shop {shop_uuid} domain {domain} conflicts with existing shop {existing_shop}")]
     DomainsConflict {
         existing_shop: Uuid,
@@ -78,16 +87,17 @@ pub enum ShopMode {
 }
 
 /// Raw shop definition arriving from MCP before per-shop pipeline compilation.
-///
-/// `headers` is 100% dynamic — populated directly from MCP's `map<string, string>`
-/// without hardcoding any tenant header names in `hproxy`.
 #[derive(Debug, Clone)]
 pub struct ShopSpec {
     pub uuid: Uuid,
     pub domains: Vec<Domain>,
     pub mode: ShopMode,
     pub backend_id: Arc<str>,
-    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub api_v2_backend_id: Option<Arc<str>>,
+    pub cache_generation: u32,
+    pub fb_bot_cache_enabled: bool,
+    /// Dynamic `map<string, string>` of tenant backend headers sent by MCP (`x-db-master`, Redis, vars).
+    pub backend_headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl ShopSpec {
@@ -116,12 +126,30 @@ impl ShopSpec {
             domains,
             mode: ShopMode::Active,
             backend_id: backend_id.into(),
-            headers: Vec::new(),
+            api_v2_backend_id: None,
+            cache_generation: 0,
+            fb_bot_cache_enabled: true,
+            backend_headers: Vec::new(),
         })
     }
 
     pub fn with_mode(mut self, mode: ShopMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    pub fn with_api_v2_backend(mut self, api_v2_pool_id: impl Into<Arc<str>>) -> Self {
+        self.api_v2_backend_id = Some(api_v2_pool_id.into());
+        self
+    }
+
+    pub fn with_cache_generation(mut self, cache_generation: u32) -> Self {
+        self.cache_generation = cache_generation;
+        self
+    }
+
+    pub fn with_fb_bot_cache(mut self, enabled: bool) -> Self {
+        self.fb_bot_cache_enabled = enabled;
         self
     }
 
@@ -132,12 +160,20 @@ impl ShopSpec {
                 name: name.to_owned(),
                 reason: e.to_string(),
             })?;
+
+        if is_reserved_edge_header(&hdr_name) {
+            return Err(RouteError::ReservedEdgeHeader {
+                shop_uuid: self.uuid,
+                name: name.to_owned(),
+            });
+        }
+
         let hdr_val = HeaderValue::from_str(value).map_err(|e| RouteError::InvalidHeader {
             shop_uuid: self.uuid,
             name: name.to_owned(),
             reason: e.to_string(),
         })?;
-        self.headers.push((hdr_name, hdr_val));
+        self.backend_headers.push((hdr_name, hdr_val));
         Ok(self)
     }
 
@@ -153,19 +189,31 @@ impl ShopSpec {
         Ok(self)
     }
 
-    /// Compiles this shop specification into an immutable [`ShopConfig`] with a flat [`L7Pipeline`].
-    pub fn compile(self, blocked_html: &Bytes, maintenance_html: &Bytes) -> ShopConfig {
+    /// Compiles this shop specification into a flat, self-contained [`L7Pipeline`]:
+    ///
+    /// 1. `StaticPageFilter` (if `Blocked` -> exits early; if `Maintenance` -> QA whitelist bypass)
+    /// 2. `AtsRouteFilter` (sets `x-project-uuid` & `x-cache-gen`, exits via `Route(AtsCdn)`)
+    /// 3. `SetHeadersFilter` (safe zone: adds all secret `backend_headers` for K8s backends)
+    /// 4. `ApiV2BackendRouteFilter` (if `api_v2` active -> exits via `Route(Backend(api_v2))`)
+    /// 5. `LongRunningRouteFilter` (if configured -> exits via `Route(Backend(LONG_RUNNING))`)
+    /// 6. `ResponseCacheFilter` (if enabled -> HIT `Respond(200)` or MISS `Route(CachedBackend)`)
+    /// 7. `DefaultBackendRouteFilter` (catch-all -> `Route(Backend(STANDARD))`)
+    pub fn compile(
+        self,
+        blocked_html: &Bytes,
+        maintenance_html: &Bytes,
+        long_running_routes: &[LongRunningMatch],
+        response_cache: &Arc<ResponseCache>,
+    ) -> ShopConfig {
         let mut builder = L7Pipeline::builder();
 
         match self.mode {
             ShopMode::Blocked => {
-                // Short-circuit: blocked shops never select an upstream or inject headers.
                 builder.push(StaticPageFilter::blocked(blocked_html.clone()));
                 return ShopConfig {
                     uuid: self.uuid,
                     domains: self.domains,
                     mode: self.mode,
-                    backend_id: self.backend_id,
                     l7: Arc::new(builder.build()),
                 };
             }
@@ -175,20 +223,43 @@ impl ShopSpec {
             ShopMode::Active => {}
         }
 
-        builder.push(BackendSelectFilter::new(Arc::clone(&self.backend_id)));
+        // Step 2: Static CDN images exit here BEFORE secret backend headers are added.
+        builder.push(AtsRouteFilter::new(self.uuid, self.cache_generation));
 
-        if !self.headers.is_empty() {
-            builder.push(SetHeadersFilter::new(self.headers));
+        // Step 3: Safe to attach all dynamic MCP backend headers (DB/Redis/Variables).
+        if !self.backend_headers.is_empty() {
+            builder.push(SetHeadersFilter::new(self.backend_headers));
         }
 
-        // MandatoryHeadersFilter runs last so tenant headers cannot spoof X-Real-IP / Challenge.
-        builder.push(MandatoryHeadersFilter);
+        // Step 4: Dedicated API-v2 pod pool (before long-running `/api/` prefixes).
+        if let Some(api_v2_pool) = self.api_v2_backend_id {
+            builder.push(ApiV2BackendRouteFilter::new(api_v2_pool));
+        }
+
+        // Step 5: Long-running import/feed routes (before RAM response cache).
+        if !long_running_routes.is_empty() {
+            builder.push(LongRunningRouteFilter::new(
+                Arc::clone(&self.backend_id),
+                long_running_routes.to_vec(),
+            ));
+        }
+
+        // Step 6: Short-TTL in-memory response cache (HIT -> Respond, MISS -> CachedBackend).
+        if self.fb_bot_cache_enabled {
+            builder.push(ResponseCacheFilter::fb_bot(
+                self.uuid,
+                Arc::clone(&self.backend_id),
+                Arc::clone(response_cache),
+            ));
+        }
+
+        // Step 7: Catch-all default monolith backend.
+        builder.push(DefaultBackendRouteFilter::new(self.backend_id));
 
         ShopConfig {
             uuid: self.uuid,
             domains: self.domains,
             mode: self.mode,
-            backend_id: self.backend_id,
             l7: Arc::new(builder.build()),
         }
     }
@@ -199,7 +270,6 @@ pub struct ShopConfig {
     pub uuid: Uuid,
     pub domains: Vec<Domain>,
     pub mode: ShopMode,
-    pub backend_id: Arc<str>,
     pub l7: Arc<L7Pipeline>,
 }
 

@@ -2,40 +2,53 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use hyper::Request;
-use hyper::header::HeaderName;
+use hyper::header::{HeaderName, HeaderValue};
 
 use crate::ip_set::IpSet;
-use crate::pipeline::{ClientFlags, L7Ctx, L7Filter, L7Verdict};
+use crate::pipeline::{L7Ctx, L7Filter, L7Verdict};
 
 const HDR_X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const HDR_TRUE_CLIENT_IP: HeaderName = HeaderName::from_static("true-client-ip");
 const HDR_X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const HDR_X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const HDR_CF_CONNECTING_IP: HeaderName = HeaderName::from_static("cf-connecting-ip");
 const HDR_CF_IPCOUNTRY: HeaderName = HeaderName::from_static("cf-ipcountry");
+const HDR_REQUEST_ID: HeaderName = HeaderName::from_static("requestid");
+const HDR_X_WHITELISTED: HeaderName = HeaderName::from_static("x-whitelisted");
 
-/// Enforces the Cloudflare client-IP trust boundary and populates [`L7Ctx::real_ip`] + [`L7Ctx::flags`].
-///
-/// 1. Strips untrusted incoming identity headers (`x-real-ip`, `true-client-ip`).
-/// 2. If `conn.is_trusted_cdn`, extracts the buyer IP from `cf-connecting-ip` (falling back to TCP peer IP).
-/// 3. If `!conn.is_trusted_cdn`, strips `x-forwarded-for`, `cf-connecting-ip`, and `cf-ipcountry`,
-///    and uses `conn.peer_addr.ip()`.
-/// 4. Sets `ClientFlags::WHITELISTED` and `ClientFlags::BOT_WHITELISTED` bitflags without short-circuiting.
-#[derive(Debug, Clone)]
-pub struct RealIpAndFlagsFilter {
-    ip_whitelist: Arc<IpSet>,
-    bot_whitelist: Arc<IpSet>,
+/// Reserved edge identity/challenge headers that tenant `ShopSpec` maps must never overwrite.
+pub fn is_reserved_edge_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "x-real-ip"
+            | "true-client-ip"
+            | "x-forwarded-for"
+            | "x-forwarded-proto"
+            | "cf-connecting-ip"
+            | "cf-ipcountry"
+            | "requestid"
+            | "x-whitelisted"
+            | "x-country-code"
+            | "x-horoshop-challenge"
+            | "x-horoshop-challenge-hard"
+    )
 }
 
-impl RealIpAndFlagsFilter {
-    pub fn new(ip_whitelist: Arc<IpSet>, bot_whitelist: Arc<IpSet>) -> Self {
-        Self {
-            ip_whitelist,
-            bot_whitelist,
-        }
+/// Enforces the Cloudflare client-IP trust boundary, evaluates the unified `ip_whitelist`,
+/// and immediately writes trusted edge identity headers (`x-real-ip`, `x-forwarded-for`,
+/// `x-forwarded-proto`, `requestid`, `x-whitelisted`) onto `req`.
+#[derive(Debug, Clone)]
+pub struct RealIpFilter {
+    ip_whitelist: Arc<IpSet>,
+}
+
+impl RealIpFilter {
+    pub fn new(ip_whitelist: Arc<IpSet>) -> Self {
+        Self { ip_whitelist }
     }
 }
 
-impl L7Filter for RealIpAndFlagsFilter {
+impl L7Filter for RealIpFilter {
     #[inline]
     fn apply<B>(&self, req: &mut Request<B>, ctx: &mut L7Ctx<'_>) -> L7Verdict {
         let headers = req.headers_mut();
@@ -56,13 +69,32 @@ impl L7Filter for RealIpAndFlagsFilter {
         };
 
         ctx.real_ip = real_ip;
+        ctx.is_whitelisted = self.ip_whitelist.contains(real_ip);
 
-        if self.ip_whitelist.contains(real_ip) {
-            ctx.flags |= ClientFlags::WHITELISTED;
+        if let Ok(ip_val) = HeaderValue::from_str(&real_ip.to_string()) {
+            headers.insert(HDR_X_REAL_IP, ip_val.clone());
+            headers.insert(HDR_X_FORWARDED_FOR, ip_val);
         }
-        if self.bot_whitelist.contains(real_ip) {
-            ctx.flags |= ClientFlags::BOT_WHITELISTED;
+
+        let proto = if ctx.is_https {
+            HeaderValue::from_static("https")
+        } else {
+            HeaderValue::from_static("http")
+        };
+        headers.insert(HDR_X_FORWARDED_PROTO, proto);
+
+        if !headers.contains_key(HDR_REQUEST_ID)
+            && let Ok(trace_val) = HeaderValue::from_str(&ctx.conn.trace_id)
+        {
+            headers.insert(HDR_REQUEST_ID, trace_val);
         }
+
+        let wl_val = if ctx.is_whitelisted {
+            HeaderValue::from_static("true")
+        } else {
+            HeaderValue::from_static("false")
+        };
+        headers.insert(HDR_X_WHITELISTED, wl_val);
 
         L7Verdict::Continue
     }

@@ -44,7 +44,7 @@ impl L7Filter for DeniedPathsFilter {
                 .get(..pfx.len())
                 .is_some_and(|head| head.eq_ignore_ascii_case(pfx.as_bytes()))
             {
-                return L7Verdict::Respond(plain_error_response(
+                return L7Verdict::respond(plain_error_response(
                     StatusCode::FORBIDDEN,
                     Bytes::from_static(b"403 Forbidden\n"),
                 ));

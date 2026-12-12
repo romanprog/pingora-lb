@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
-use std::ops::{BitOr, BitOrAssign};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -8,60 +8,18 @@ use hyper::body::Incoming;
 use hyper::{Request, Response};
 use uuid::Uuid;
 
+use crate::filters::acme_route::AcmeTechRouteFilter;
 use crate::filters::ats_route::AtsRouteFilter;
 use crate::filters::blacklist::L7BlacklistFilter;
 use crate::filters::denied_paths::DeniedPathsFilter;
-use crate::filters::edge_headers::MandatoryHeadersFilter;
 use crate::filters::pre_tls::{PreTlsBlacklistFilter, PreTlsIpFlagsFilter, PreTlsRulesFilter};
-use crate::filters::real_ip::RealIpAndFlagsFilter;
+use crate::filters::real_ip::RealIpFilter;
+use crate::filters::response_cache::ResponseCacheFilter;
 use crate::filters::set_headers::SetHeadersFilter;
-use crate::filters::shop::{BackendSelectFilter, StaticPageFilter};
-
-/// Compact 1-byte bitmask storing client trust classifications on [`L7Ctx`].
-///
-/// Using bitflags + per-filter `exclude_mask` instead of an early-return `Allow` verdict
-/// guarantees that whitelisted requests never skip downstream routing or header-mutation filters.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ClientFlags(u8);
-
-impl ClientFlags {
-    pub const NONE: Self = Self(0);
-    /// Internal infrastructure, office, or QA IPs (bypasses rate limits, maintenance pages, and blacklists).
-    pub const WHITELISTED: Self = Self(1 << 0);
-    /// Verified search/social crawler CIDRs (Googlebot, Bingbot, Meta ASN); logged as `X-Bot-Whitelisted`.
-    pub const BOT_WHITELISTED: Self = Self(1 << 1);
-
-    #[inline(always)]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    #[inline(always)]
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    #[inline(always)]
-    pub const fn intersects(self, mask: Self) -> bool {
-        (self.0 & mask.0) != 0
-    }
-}
-
-impl BitOr for ClientFlags {
-    type Output = Self;
-
-    #[inline(always)]
-    fn bitor(self, rhs: Self) -> Self::Output {
-        self.union(rhs)
-    }
-}
-
-impl BitOrAssign for ClientFlags {
-    #[inline(always)]
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
+use crate::filters::shop::{
+    ApiV2BackendRouteFilter, DefaultBackendRouteFilter, LongRunningRouteFilter, StaticPageFilter,
+};
+use crate::response_cache::{PendingCacheKey, ResponseCache};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CountryTier {
@@ -72,30 +30,68 @@ pub enum CountryTier {
     Default,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ChallengeMode {
-    #[default]
-    None,
-    Soft,
-    Hard,
+/// Timeout and retry behavior attached to a [`SelectedUpstream::Backend`] route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutePolicy {
+    /// Overall request timeout (`None` disables overall timeout for multi-hour imports/exports).
+    pub timeout: Option<Duration>,
+    /// Stream inactivity timeout.
+    pub idle_timeout: Duration,
+    /// Maximum connection-level retries (`connect-failure`, `reset`) during KEDA scale-down.
+    pub max_connect_retries: u8,
 }
 
-/// Upstream destination selected during the L7 filter pipeline.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum UpstreamTarget {
-    #[default]
-    Unassigned,
-    /// Standalone ATS cache fleet balanced via consistent Ketama hash ring.
-    AtsKetama,
-    /// Versioned K8s tenant backend pool (e.g. `"bk-4-16-2"`).
-    Backend(Arc<str>),
+impl RoutePolicy {
+    pub const STANDARD: Self = Self {
+        timeout: Some(Duration::from_secs(600)),
+        idle_timeout: Duration::from_secs(300),
+        max_connect_retries: 2,
+    };
+
+    pub const LONG_RUNNING: Self = Self {
+        timeout: None,
+        idle_timeout: Duration::from_secs(3600),
+        max_connect_retries: 0,
+    };
+}
+
+impl Default for RoutePolicy {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
+/// Concrete upstream destination produced when the L7 filter pipeline finishes via [`L7Verdict::Route`].
+///
+/// Notice there is no `Unassigned` state: reaching the upstream executor without a concrete
+/// destination and fully prepared request headers is unrepresentable in the type system.
+#[derive(Debug, Clone)]
+pub enum SelectedUpstream {
+    /// MCP technical endpoint (`mcp-api:8088`) for `/.well-known/acme-challenge/*`.
+    TechMcpApi,
+    /// Standalone ATS cache fleet balanced via `pingora-ketama` consistent hash ring.
+    AtsCdn {
+        shop_uuid: Uuid,
+        cache_generation: u32,
+    },
+    /// Versioned K8s tenant backend pool (serves both main PHP monolith and `{id}-api-v2` pools).
+    Backend {
+        pool_id: Arc<str>,
+        policy: RoutePolicy,
+    },
+    /// Cache-filling backend wrapper returned by [`ResponseCacheFilter`] on a cache MISS.
+    CachedBackend {
+        pool_id: Arc<str>,
+        cache: Arc<ResponseCache>,
+        cache_key: PendingCacheKey,
+        ttl: Duration,
+    },
 }
 
 /// TCP/TLS connection metadata living for the entire lifetime of a downstream connection.
 ///
-/// Note: Because a single HTTP/2 connection from a trusted CDN (Cloudflare) multiplexes
-/// requests from many distinct end-users (`CF-Connecting-IP`), buyer-specific IP, country,
-/// and whitelist flags live on [`L7Ctx`], while `ConnCtx` tracks only TCP peer properties.
+/// Buyer-specific IP, country, and whitelist status live on [`L7Ctx`] because a single HTTP/2
+/// connection from Cloudflare multiplexes requests from many distinct end-users (`CF-Connecting-IP`).
 #[derive(Debug)]
 pub struct ConnCtx {
     pub trace_id: Arc<str>,
@@ -132,46 +128,43 @@ impl ConnCtx {
     }
 }
 
-/// Per-HTTP-request stack scratchpad (zero heap allocations).
+/// Per-HTTP-request stack scratchpad (zero heap allocations, zero inter-filter side-channel state).
 #[derive(Debug)]
 pub struct L7Ctx<'a> {
     pub conn: &'a ConnCtx,
-    pub shop_uuid: Uuid,
+    /// Populated once the tenant shop is resolved (remains `None` during pre-shop global filters).
+    pub shop_uuid: Option<Uuid>,
     pub host: &'a str,
     pub is_https: bool,
     pub real_ip: IpAddr,
-    pub flags: ClientFlags,
+    pub is_whitelisted: bool,
     pub country: [u8; 2],
     pub tier: CountryTier,
     pub is_static: bool,
     pub is_api: bool,
-    pub challenge: ChallengeMode,
     pub matched_shadow_rule: Option<Arc<str>>,
-    pub upstream: UpstreamTarget,
 }
 
 impl<'a> L7Ctx<'a> {
-    pub fn new(conn: &'a ConnCtx, shop_uuid: Uuid, host: &'a str, is_https: bool) -> Self {
+    pub fn new(conn: &'a ConnCtx, host: &'a str, is_https: bool) -> Self {
         Self {
             conn,
-            shop_uuid,
+            shop_uuid: None,
             host,
             is_https,
             real_ip: conn.peer_addr.ip(),
-            flags: ClientFlags::NONE,
+            is_whitelisted: false,
             country: *b"XX",
             tier: CountryTier::Default,
             is_static: false,
             is_api: false,
-            challenge: ChallengeMode::None,
             matched_shadow_rule: None,
-            upstream: UpstreamTarget::Unassigned,
         }
     }
 }
 
 // ============================================================================
-// Phase A: Pre-TLS Pipeline (runs once per TCP connection before TLS crypto)
+// Phase 1: Pre-TLS Pipeline (runs once per TCP connection before TLS crypto)
 // ============================================================================
 
 #[derive(Debug, PartialEq, Eq)]
@@ -259,98 +252,91 @@ impl PreTlsPipelineBuilder {
 }
 
 // ============================================================================
-// Phase C: L7 HTTP Pipeline (runs once per HTTP request: Global -> Shop)
+// Phase 2: L7 HTTP Pipeline (Pre-Shop Global -> Global Protections -> Shop)
 // ============================================================================
 
 pub enum L7Verdict {
     Continue,
-    Respond(Response<Full<Bytes>>),
+    /// Boxed so the 144-byte `hyper::Response` does not bloat `L7Verdict` on the 99.9% `Continue` hot path.
+    Respond(Box<Response<Full<Bytes>>>),
+    Route(SelectedUpstream),
+}
+
+impl L7Verdict {
+    #[inline]
+    pub fn respond(resp: Response<Full<Bytes>>) -> Self {
+        Self::Respond(Box::new(resp))
+    }
 }
 
 /// Phase contract implemented by every L7 HTTP filter module (`src/filters/*.rs`).
 ///
-/// Because [`L7Step`] uses static `enum` dispatch rather than `dyn L7Filter`, `apply<B>` can be
-/// generic over the request body `B`. Production passes Hyper's `Request<Incoming>`, while unit
-/// tests can construct lightweight `Request<()>` values without opening real sockets.
+/// Static `enum` dispatch on [`L7Step`] allows `apply<B>` to stay generic over the request body `B`
+/// (`Request<Incoming>` in production, lightweight `Request<()>` in unit tests).
 pub trait L7Filter: Send + Sync {
     fn apply<B>(&self, req: &mut Request<B>, ctx: &mut L7Ctx<'_>) -> L7Verdict;
 }
 
 #[derive(Debug)]
 pub enum L7Step {
-    RealIpAndFlags(RealIpAndFlagsFilter),
+    RealIp(RealIpFilter),
     DeniedPaths(DeniedPathsFilter),
+    AcmeTechRoute(AcmeTechRouteFilter),
     Blacklist(L7BlacklistFilter),
-    AtsRoute(AtsRouteFilter),
     StaticPage(StaticPageFilter),
-    SelectBackend(BackendSelectFilter),
+    AtsRoute(AtsRouteFilter),
     SetHeaders(SetHeadersFilter),
-    MandatoryHeaders(MandatoryHeadersFilter),
+    ApiV2BackendRoute(ApiV2BackendRouteFilter),
+    LongRunningRoute(LongRunningRouteFilter),
+    ResponseCache(ResponseCacheFilter),
+    DefaultBackendRoute(DefaultBackendRouteFilter),
 }
 
 impl L7Step {
     #[inline]
     pub fn apply<B>(&self, req: &mut Request<B>, ctx: &mut L7Ctx<'_>) -> L7Verdict {
         match self {
-            Self::RealIpAndFlags(f) => f.apply(req, ctx),
+            Self::RealIp(f) => f.apply(req, ctx),
             Self::DeniedPaths(f) => f.apply(req, ctx),
+            Self::AcmeTechRoute(f) => f.apply(req, ctx),
             Self::Blacklist(f) => f.apply(req, ctx),
-            Self::AtsRoute(f) => f.apply(req, ctx),
             Self::StaticPage(f) => f.apply(req, ctx),
-            Self::SelectBackend(f) => f.apply(req, ctx),
+            Self::AtsRoute(f) => f.apply(req, ctx),
             Self::SetHeaders(f) => f.apply(req, ctx),
-            Self::MandatoryHeaders(f) => f.apply(req, ctx),
+            Self::ApiV2BackendRoute(f) => f.apply(req, ctx),
+            Self::LongRunningRoute(f) => f.apply(req, ctx),
+            Self::ResponseCache(f) => f.apply(req, ctx),
+            Self::DefaultBackendRoute(f) => f.apply(req, ctx),
         }
     }
 }
 
-impl From<RealIpAndFlagsFilter> for L7Step {
-    fn from(f: RealIpAndFlagsFilter) -> Self {
-        Self::RealIpAndFlags(f)
-    }
+macro_rules! impl_from_l7_step {
+    ($($variant:ident($ty:ty)),+ $(,)?) => {
+        $(
+            impl From<$ty> for L7Step {
+                #[inline]
+                fn from(f: $ty) -> Self {
+                    Self::$variant(f)
+                }
+            }
+        )+
+    };
 }
 
-impl From<DeniedPathsFilter> for L7Step {
-    fn from(f: DeniedPathsFilter) -> Self {
-        Self::DeniedPaths(f)
-    }
-}
-
-impl From<L7BlacklistFilter> for L7Step {
-    fn from(f: L7BlacklistFilter) -> Self {
-        Self::Blacklist(f)
-    }
-}
-
-impl From<AtsRouteFilter> for L7Step {
-    fn from(f: AtsRouteFilter) -> Self {
-        Self::AtsRoute(f)
-    }
-}
-
-impl From<StaticPageFilter> for L7Step {
-    fn from(f: StaticPageFilter) -> Self {
-        Self::StaticPage(f)
-    }
-}
-
-impl From<BackendSelectFilter> for L7Step {
-    fn from(f: BackendSelectFilter) -> Self {
-        Self::SelectBackend(f)
-    }
-}
-
-impl From<SetHeadersFilter> for L7Step {
-    fn from(f: SetHeadersFilter) -> Self {
-        Self::SetHeaders(f)
-    }
-}
-
-impl From<MandatoryHeadersFilter> for L7Step {
-    fn from(f: MandatoryHeadersFilter) -> Self {
-        Self::MandatoryHeaders(f)
-    }
-}
+impl_from_l7_step!(
+    RealIp(RealIpFilter),
+    DeniedPaths(DeniedPathsFilter),
+    AcmeTechRoute(AcmeTechRouteFilter),
+    Blacklist(L7BlacklistFilter),
+    StaticPage(StaticPageFilter),
+    AtsRoute(AtsRouteFilter),
+    SetHeaders(SetHeadersFilter),
+    ApiV2BackendRoute(ApiV2BackendRouteFilter),
+    LongRunningRoute(LongRunningRouteFilter),
+    ResponseCache(ResponseCacheFilter),
+    DefaultBackendRoute(DefaultBackendRouteFilter),
+);
 
 #[derive(Debug, Default)]
 pub struct L7Pipeline {
@@ -373,14 +359,14 @@ impl L7Pipeline {
     #[inline]
     pub fn run<B>(&self, req: &mut Request<B>, ctx: &mut L7Ctx<'_>) -> L7Verdict {
         for step in &self.steps {
-            if let L7Verdict::Respond(resp) = step.apply(req, ctx) {
-                return L7Verdict::Respond(resp);
+            match step.apply(req, ctx) {
+                L7Verdict::Continue => {}
+                terminal => return terminal,
             }
         }
         L7Verdict::Continue
     }
 
-    /// Convenience specialization for Hyper's `Request<Incoming>` on the server hot path.
     #[inline]
     pub fn run_incoming(&self, req: &mut Request<Incoming>, ctx: &mut L7Ctx<'_>) -> L7Verdict {
         self.run(req, ctx)

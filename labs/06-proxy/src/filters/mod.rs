@@ -3,12 +3,13 @@ use http_body_util::Full;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
 
+pub mod acme_route;
 pub mod ats_route;
 pub mod blacklist;
 pub mod denied_paths;
-pub mod edge_headers;
 pub mod pre_tls;
 pub mod real_ip;
+pub mod response_cache;
 pub mod set_headers;
 pub mod shop;
 
